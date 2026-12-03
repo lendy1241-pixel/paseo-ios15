@@ -92,12 +92,20 @@ function patchReactNativeMinIos() {
         walkPodspecs(full, depth + 1);
       } else if (ent.name.endsWith(".podspec")) {
         let content = fs.readFileSync(full, "utf8");
-        const replaced = content
-          .replace(/(:ios\s*=>\s*['"])15\.[1-9](['"])/g, `$1${targetVersion}$2`)
-          .replace(/(platform\s*=\s*:ios,\s*['"])15\.[1-9](['"])/g, `$1${targetVersion}$2`)
-          .replace(/(ios\.deployment_target\s*=\s*['"])15\.[1-9](['"])/g, `$1${targetVersion}$2`);
-        if (replaced !== content) {
-          fs.writeFileSync(full, replaced, "utf8");
+        const lines = content.split("\n");
+        let changed = false;
+        const patchedLines = lines.map((line) => {
+          if (/(ios|platform|deployment)/i.test(line)) {
+            const next = line.replace(/(['"])(15\.[1-9]|16\.[0-9])\1/g, `$1${targetVersion}$1`);
+            if (next !== line) {
+              changed = true;
+              return next;
+            }
+          }
+          return line;
+        });
+        if (changed) {
+          fs.writeFileSync(full, patchedLines.join("\n"), "utf8");
           console.log(`[patch] Lowered podspec iOS floor in ${path.relative(repoDir, full)} -> ${targetVersion}`);
         }
       }
@@ -122,6 +130,27 @@ function patchPodsAndPodfile() {
 
   if (fs.existsSync(podfilePath)) {
     let podfile = fs.readFileSync(podfilePath, "utf8");
+
+    // Monkey-patch CocoaPods Pod::Specification#deployment_target so ANY local/remote spec > targetVersion clamps to targetVersion
+    const specClampHeader = `# [paseo-ios15-spec-clamp]
+require 'cocoapods-core'
+module Pod
+  class Specification
+    alias_method :__orig_deployment_target, :deployment_target
+    def deployment_target(platform_name)
+      val = __orig_deployment_target(platform_name)
+      if platform_name.to_sym == :ios && val && Gem::Version.new(val.to_s) > Gem::Version.new('${targetVersion}')
+        return '${targetVersion}'
+      end
+      val
+    end
+  end
+end
+
+`;
+    if (!podfile.includes("[paseo-ios15-spec-clamp]")) {
+      podfile = specClampHeader + podfile;
+    }
 
     // Force top-level platform :ios to targetVersion
     podfile = podfile.replace(
