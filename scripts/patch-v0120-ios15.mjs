@@ -298,6 +298,24 @@ module.exports.configurePasteInputPodfile = configurePasteInputPodfile;
     );
     console.log("[hybrid] Patched paseo-hardware-keyboard/app.plugin.js -> Expo 54 no-op");
   }
+
+  // 9. Rename private var `cursor` -> `terminalCursor` in PaseoTerminalView.swift to avoid colliding
+  // with RN 0.81's `UIView.cursor: RCTCursor` property.
+  const termViewPath = path.join(appDir, "modules", "paseo-terminal", "ios", "PaseoTerminalView.swift");
+  if (fs.existsSync(termViewPath)) {
+    let src = fs.readFileSync(termViewPath, "utf8");
+    const next = src
+      .replace("private var cursor: (row: Int, col: Int)?", "private var terminalCursor: (row: Int, col: Int)?")
+      .replace("let previousCursor = cursor", "let previousCursor = terminalCursor")
+      .replace("cursor = record.cursor.map", "terminalCursor = record.cursor.map")
+      .replace("(previousCursor?.row == index || cursor?.row == index)", "(previousCursor?.row == index || terminalCursor?.row == index)")
+      .replace("&& (previousCursor?.row != cursor?.row || previousCursor?.col != cursor?.col)", "&& (previousCursor?.row != terminalCursor?.row || previousCursor?.col != terminalCursor?.col)")
+      .replace("if let cursor {", "if let cursor = terminalCursor {");
+    if (next !== src) {
+      fs.writeFileSync(termViewPath, next, "utf8");
+      console.log("[hybrid] Renamed PaseoTerminalView.swift `cursor` -> `terminalCursor` (RN 0.81 UIView.cursor compat)");
+    }
+  }
 }
 
 function patchAppConfig() {
