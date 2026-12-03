@@ -111,7 +111,7 @@ jobs:
           rm -rf Payload
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
-          IPA_NAME="Paseo-${{ inputs.paseo_ref || 'v0.12.0' }}-iOS${{ inputs.ios_target || '15.0' }}-TrollStore.ipa"
+          IPA_NAME="Paseo-${{ inputs.paseo_ref || 'v0.12.0' }}-iOS${{ inputs.ios_target || '15.0' }}-compact-TrollStore.ipa"
           zip -qry "$GITHUB_WORKSPACE/$IPA_NAME" Payload
           ls -lh "$GITHUB_WORKSPACE/$IPA_NAME"
           echo "IPA_PATH=$GITHUB_WORKSPACE/$IPA_NAME" >> "$GITHUB_ENV"

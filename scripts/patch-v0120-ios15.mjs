@@ -210,8 +210,166 @@ end
   }
 }
 
+function replaceExact(filePath, target, replacement, label) {
+  let src = fs.readFileSync(filePath, "utf8");
+  const normalizedTarget = target.replace(/\r\n/g, "\n");
+  const normalizedSrc = src.replace(/\r\n/g, "\n");
+  if (!normalizedSrc.includes(normalizedTarget)) {
+    throw new Error(`[ui-patch] Target not found for ${label} in ${filePath}`);
+  }
+  const updated = normalizedSrc.replace(normalizedTarget, replacement);
+  fs.writeFileSync(filePath, updated, "utf8");
+  console.log(`[ui-patch] Applied ${label} -> ${path.relative(repoDir, filePath)}`);
+}
+
+function patchCompactMobileUI() {
+  const srcRoot = path.join(appDir, "src");
+  if (!fs.existsSync(srcRoot)) {
+    console.log("[ui-patch] Skipping UI patch (packages/app/src not present)");
+    return;
+  }
+
+  // 1. Tighter mobile header & footer constants
+  const layoutFile = path.join(srcRoot, "constants", "layout.ts");
+  replaceExact(layoutFile, "export const FOOTER_HEIGHT = 75;", "export const FOOTER_HEIGHT = 50;", "FOOTER_HEIGHT 75->50");
+  replaceExact(
+    layoutFile,
+    "export const HEADER_INNER_HEIGHT_MOBILE = 56;",
+    "export const HEADER_INNER_HEIGHT_MOBILE = 40;",
+    "HEADER_INNER_HEIGHT_MOBILE 56->40"
+  );
+  replaceExact(
+    layoutFile,
+    "export const HEADER_TOP_PADDING_MOBILE = 8;",
+    "export const HEADER_TOP_PADDING_MOBILE = 0;",
+    "HEADER_TOP_PADDING_MOBILE 8->0"
+  );
+
+  // 2. Pull compact header closer to status bar (save dead gap under notch)
+  const compactHeaderFile = path.join(srcRoot, "components", "headers", "compact-header.tsx");
+  replaceExact(
+    compactHeaderFile,
+    "() => [styles.root, { paddingTop: insets.top + HEADER_TOP_PADDING_MOBILE }],",
+    "() => [styles.root, { paddingTop: Math.max(0, insets.top - 4) + HEADER_TOP_PADDING_MOBILE }],",
+    "CompactHeader top safe-area trim -4pt"
+  );
+
+  // 3. Shrink top floating header fade overhang so top 2 lines of messages are not washed out
+  const floatingHeaderFile = path.join(srcRoot, "components", "floating-header", "index.tsx");
+  replaceExact(floatingHeaderFile, "const FADE_OVERHANG = 48;", "const FADE_OVERHANG = 12;", "FADE_OVERHANG 48->12");
+  replaceExact(
+    floatingHeaderFile,
+    "const FADE_SOLID_FRACTION = 0.57;",
+    "const FADE_SOLID_FRACTION = 0.78;",
+    "FADE_SOLID_FRACTION 0.57->0.78"
+  );
+
+  // 4. Trim excess bottom whitespace below assistant turn footer (32pt -> 8pt)
+  const turnFooterFile = path.join(srcRoot, "agent-stream", "turn-footer.tsx");
+  replaceExact(
+    turnFooterFile,
+    "export const TURN_FOOTER_BOTTOM_SPACING = SPACING[8];",
+    "export const TURN_FOOTER_BOTTOM_SPACING = SPACING[2];",
+    "TURN_FOOTER_BOTTOM_SPACING SPACING[8]->SPACING[2]"
+  );
+  replaceExact(
+    turnFooterFile,
+    "marginTop: theme.spacing[2] + 5,",
+    "marginTop: theme.spacing[1.5],",
+    "turnFooterRow marginTop 13->6"
+  );
+
+  // 5. Tighten mobile chat horizontal padding slightly for wider reading width
+  const streamViewFile = path.join(srcRoot, "agent-stream", "view.tsx");
+  replaceExact(
+    streamViewFile,
+    `    paddingHorizontal: {
+      xs: theme.spacing[3],
+      md: theme.spacing[4],
+    },`,
+    `    paddingHorizontal: {
+      xs: theme.spacing[1],
+      md: theme.spacing[4],
+    },`,
+    "AgentStream listContentContainer.xs horizontal padding 12->4"
+  );
+
+  // 6. Compact composer outer padding (bottom 16->4, horizontal 16->8)
+  const composerIndexFile = path.join(srcRoot, "composer", "index.tsx");
+  replaceExact(
+    composerIndexFile,
+    `    paddingHorizontal: theme.spacing[4],
+    paddingBottom: theme.spacing[4],`,
+    `    paddingHorizontal: theme.spacing[2],
+    paddingBottom: theme.spacing[1],`,
+    "Composer inputAreaContainer padding tighter"
+  );
+
+  // 7. Compact composer card inner spacing (minHeight 30->22, gap 12->4, top/bottom padding 8->6)
+  const composerInputFile = path.join(srcRoot, "composer", "input", "input.tsx");
+  replaceExact(
+    composerInputFile,
+    "const MIN_INPUT_HEIGHT_MOBILE = 30;",
+    "const MIN_INPUT_HEIGHT_MOBILE = 22;",
+    "MIN_INPUT_HEIGHT_MOBILE 30->22"
+  );
+  replaceExact(
+    composerInputFile,
+    `  inputWrapper: {
+    flexShrink: 1,
+    flexDirection: "column",
+    gap: theme.spacing[3],`,
+    `  inputWrapper: {
+    flexShrink: 1,
+    flexDirection: "column",
+    gap: theme.spacing[1],`,
+    "Composer input card gap 12->4"
+  );
+  replaceExact(
+    composerInputFile,
+    `    paddingTop: {
+      xs: theme.spacing[2],
+      md: theme.spacing[4],
+    },
+    // The button row bleeds 6px horizontally, so match its corner inset at the bottom.
+    paddingBottom: {
+      xs: theme.spacing[2],
+      md: theme.spacing[3],
+    },`,
+    `    paddingTop: {
+      xs: theme.spacing[1.5],
+      md: theme.spacing[4],
+    },
+    // The button row bleeds 6px horizontally, so match its corner inset at the bottom.
+    paddingBottom: {
+      xs: theme.spacing[1.5],
+      md: theme.spacing[3],
+    },`,
+    "Composer input card xs vertical padding 8->6"
+  );
+
+  // 8. Trim bottom Home-Indicator dead gap in dock & match it in KeyboardTranslateView
+  // so keyboard open/close remains flush with zero overlap or gap.
+  const dockNativeFile = path.join(srcRoot, "composer", "dock", "index.native.tsx");
+  replaceExact(
+    dockNativeFile,
+    ": [dockStyles.composer, { paddingBottom: insets.bottom }]",
+    ": [dockStyles.composer, { paddingBottom: insets.bottom > 0 ? Math.max(0, insets.bottom - 14) : 0 }]",
+    "ComposerDock bottom safe-area trim -14pt"
+  );
+
+  const translateIosFile = path.join(srcRoot, "keyboard", "shift", "internal", "translate.ios.tsx");
+  replaceExact(
+    translateIosFile,
+    "Animated.add(height, Animated.multiply(progress, insets.bottom)),",
+    "Animated.add(height, Animated.multiply(progress, insets.bottom > 0 ? Math.max(0, insets.bottom - 14) : 0)),",
+    "KeyboardTranslateView iOS bottomInset synced with dock (-14pt)"
+  );
+}
+
 if (stage === "pre-prebuild") {
   patchAppConfig();
+  patchCompactMobileUI();
   patchReactNativeMinIos();
 } else if (stage === "post-prebuild") {
   patchReactNativeMinIos();
