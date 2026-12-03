@@ -173,16 +173,15 @@ function patchPreInstallExpo54Hybrid() {
     }
   }
 
-  // 6. Revert the 2 small Expo 57 Swift API renames in packages/expo-two-way-audio/ios/ back to Expo 54
+  // 6. Revert the Expo 57 Swift API rename in packages/expo-two-way-audio/ios/ back to Expo 54
+  // (Expo 54 uses `promise.resolver` + `promise.legacyRejecter` — only `legacyResolver` was added in Expo 57!)
   const twoWayModule = path.join(repoDir, "packages", "expo-two-way-audio", "ios", "ExpoTwoWayAudioModule.swift");
   if (fs.existsSync(twoWayModule)) {
     let src = fs.readFileSync(twoWayModule, "utf8");
-    const next = src
-      .replace(/promise\.legacyResolver/g, "promise.resolver")
-      .replace(/promise\.legacyRejecter/g, "promise.rejecter");
+    const next = src.replace(/promise\.legacyResolver/g, "promise.resolver");
     if (next !== src) {
       fs.writeFileSync(twoWayModule, next, "utf8");
-      console.log("[hybrid] Reverted ExpoTwoWayAudioModule.swift promise resolver/rejecter -> Expo 54 API");
+      console.log("[hybrid] Reverted ExpoTwoWayAudioModule.swift promise.legacyResolver -> promise.resolver (Expo 54 API)");
     }
   }
   const micPerm = path.join(repoDir, "packages", "expo-two-way-audio", "ios", "MicrophonePermissionRequester.swift");
