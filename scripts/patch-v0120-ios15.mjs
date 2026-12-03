@@ -149,12 +149,10 @@ function patchPreInstallExpo54Hybrid() {
     }
   }
 
-  // 4. Remove stale lockfile so npm install resolves clean Expo 54 graph
-  const lockPath = path.join(repoDir, "package-lock.json");
-  if (fs.existsSync(lockPath)) {
-    fs.rmSync(lockPath, { force: true });
-    console.log("[hybrid] Removed package-lock.json for clean Expo 54 dependency resolution");
-  }
+  // 4. Keep package-lock.json so non-Expo deps (@codemirror/*, mermaid, unistyles, @legendapp/list, etc.)
+  // stay at their exact v0.18.2 locked versions; write a marker so CI runs `npm install` (not `npm ci`).
+  fs.writeFileSync(path.join(repoDir, ".paseo-hybrid-expo54"), "1\n", "utf8");
+  console.log("[hybrid] Preserved package-lock.json & wrote .paseo-hybrid-expo54 marker (use npm install)");
 
   // 5. Remove patch-package patches targeting downgraded versions (57.x / 0.86.x / 4.5.x / 2.32.x / 19.2.x / 15.15.x)
   const patchesDir = path.join(repoDir, "patches");
