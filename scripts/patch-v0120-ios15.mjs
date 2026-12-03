@@ -182,6 +182,21 @@ function patchPreInstallExpo54Hybrid() {
         console.log(`[hybrid] Removed version-mismatched patch: patches/${file}`);
       }
     }
+
+    // Strip the RN 0.86-targeted ShadowTreeManager.cpp synchronous-commit hunk from
+    // react-native-unistyles+3.2.4.patch so RN 0.81.5 keeps the proven v0.12.0 Unistyles C++ path.
+    const unistylesPatchPath = path.join(patchesDir, "react-native-unistyles+3.2.4.patch");
+    if (fs.existsSync(unistylesPatchPath)) {
+      const raw = fs.readFileSync(unistylesPatchPath, "utf8");
+      const stripped = raw.replace(
+        /diff --git a\/node_modules\/react-native-unistyles\/cxx\/shadowTree\/ShadowTreeManager\.cpp[\s\S]*?(?=diff --git |$)/,
+        ""
+      );
+      if (stripped !== raw) {
+        fs.writeFileSync(unistylesPatchPath, stripped, "utf8");
+        console.log("[hybrid] Stripped ShadowTreeManager.cpp hunk from patches/react-native-unistyles+3.2.4.patch (RN 0.81.5 compat)");
+      }
+    }
   }
 
   // 6. Revert the Expo 57 Swift API rename in packages/expo-two-way-audio/ios/ back to Expo 54
@@ -352,6 +367,203 @@ module.exports.configurePasteInputPodfile = configurePasteInputPodfile;
   if (rewrittenCount > 0) {
     console.log(`[hybrid] Rewrote "expo-router/react-navigation" -> "@react-navigation/native" in ${rewrittenCount} file(s)`);
   }
+
+  // 11. Disable PaseoScrollViewComponentView +load override on RN 0.81.5 hybrid.
+  // PaseoScrollViewComponentView targets RN 0.86/0.88 Fabric ScrollView internals and
+  // registers via +load; disabling it keeps RN 0.81.5's proven RCTScrollViewComponentView.
+  const paseoScrollMm = path.join(appDir, "modules", "paseo-scroll", "ios", "PaseoScrollViewComponentView.mm");
+  if (fs.existsSync(paseoScrollMm)) {
+    const src = fs.readFileSync(paseoScrollMm, "utf8");
+    const target = "[[RCTComponentViewFactory currentComponentViewFactory] registerComponentViewClass:self];";
+    if (src.includes(target)) {
+      const next = src.replace(
+        target,
+        "// Disabled on RN 0.81.5 hybrid (keep stock RCTScrollViewComponentView)\n  // " + target
+      );
+      fs.writeFileSync(paseoScrollMm, next, "utf8");
+      console.log("[hybrid] Disabled PaseoScrollViewComponentView +load override (RN 0.81.5 compat)");
+    }
+  }
+
+  // 12. Make iOS native launch surface non-blocking on Expo 54 (let expo-router auto-hide like v0.12.0,
+  // and always force-hide via both hide() and hideAsync() when leave() is called).
+  const launchSurfacePath = path.join(srcRoot, "native-splash", "internal", "launch-surface.ts");
+  if (fs.existsSync(launchSurfacePath)) {
+    const safeLaunchSurface = `import * as SplashScreen from "expo-splash-screen";
+
+/** iOS 15 / Expo 54 hybrid: avoid preventAutoHideAsync deadlock; let expo-router + failsafe dismiss cleanly. */
+export const launchSurface = {
+  keep(): void {
+    // Do not call preventAutoHideAsync() on Expo 54 hybrid so expo-router's internal auto-hide stays active.
+  },
+  leave(): void {
+    try { SplashScreen.hide?.(); } catch {}
+    try { void SplashScreen.hideAsync?.().catch?.(() => undefined); } catch {}
+  },
+};
+
+export function LaunchScreen(): null {
+  return null;
+}
+`;
+    fs.writeFileSync(launchSurfacePath, safeLaunchSurface, "utf8");
+    console.log("[hybrid] Patched src/native-splash/internal/launch-surface.ts (non-blocking Expo 54 splash)");
+  }
+
+  // 13. Ensure RootErrorBoundary always dismisses native splash on render error so errors are never hidden.
+  const rootErrPath = path.join(srcRoot, "components", "root-error-boundary.tsx");
+  if (fs.existsSync(rootErrPath)) {
+    let src = fs.readFileSync(rootErrPath, "utf8");
+    const target = "  componentDidCatch(error: unknown, errorInfo: ErrorInfo) {";
+    if (src.includes(target) && !src.includes("expo-splash-screen")) {
+      src = src.replace(
+        target,
+        `  componentDidCatch(error: unknown, errorInfo: ErrorInfo) {\n    try { const sp = require("expo-splash-screen"); sp.hide?.(); void sp.hideAsync?.().catch?.(() => undefined); } catch {}`
+      );
+      fs.writeFileSync(rootErrPath, src, "utf8");
+      console.log("[hybrid] Patched RootErrorBoundary.componentDidCatch to force-hide native splash");
+    }
+  }
+
+  // 14. Replace packages/app/index.ts with a sequential require() bootstrap + splash failsafe + on-screen crash diagnostic.
+  // Static ES imports in index.ts are hoisted by Babel above try/catch and hide boot exceptions behind SplashScreen.storyboard.
+  const indexTsPath = path.join(appDir, "index.ts");
+  if (fs.existsSync(indexTsPath)) {
+    const safeIndexTs = `/* Paseo v0.18.2 x Expo 54 iOS 15.0 safe bootstrap + early diagnostic shield */
+const g = globalThis;
+const bootStages = [];
+let bootMounted = false;
+let diagShown = false;
+
+function forceHideSplash() {
+  try {
+    const sp = require("expo-splash-screen");
+    if (typeof sp.hide === "function") sp.hide();
+    if (typeof sp.hideAsync === "function") {
+      Promise.resolve(sp.hideAsync()).catch(() => undefined);
+    }
+  } catch {}
+}
+
+function formatErr(err) {
+  if (err instanceof Error) {
+    return \`\${err.name}: \${err.message}\\n\\n\${err.stack || "(no stack)"}\`;
+  }
+  try {
+    return typeof err === "string" ? err : JSON.stringify(err, null, 2);
+  } catch {
+    return String(err);
+  }
+}
+
+function showBootDiagnosticScreen(stage, err) {
+  forceHideSplash();
+  const detail = formatErr(err);
+  if (diagShown) return;
+  diagShown = true;
+  try {
+    const React = require("react");
+    const RN = require("react-native");
+    if (!bootMounted) {
+      const DiagApp = () =>
+        React.createElement(
+          RN.SafeAreaView,
+          { style: { flex: 1, backgroundColor: "#111111" } },
+          React.createElement(
+            RN.ScrollView,
+            { contentContainerStyle: { padding: 16, paddingTop: 24 } },
+            React.createElement(
+              RN.Text,
+              { style: { color: "#ff5555", fontSize: 18, fontWeight: "700", marginBottom: 8 } },
+              "Paseo v0.18.2 iOS15 Boot Error"
+            ),
+            React.createElement(
+              RN.Text,
+              { style: { color: "#ffcc66", fontSize: 13, marginBottom: 12 }, selectable: true },
+              \`Failed at stage: \${stage}\\nCompleted: \${bootStages.join(" -> ") || "(none)"}\`
+            ),
+            React.createElement(
+              RN.Text,
+              { style: { color: "#eeeeee", fontSize: 12, fontFamily: "Menlo" }, selectable: true },
+              detail
+            )
+          )
+        );
+      RN.AppRegistry.registerComponent("main", () => DiagApp);
+      bootMounted = true;
+    } else if (RN.Alert && typeof RN.Alert.alert === "function") {
+      RN.Alert.alert(\`Paseo Error (\${stage})\`, detail.slice(0, 1200));
+    }
+  } catch {}
+}
+
+// Install global JS error hook before any app module loads
+try {
+  if (g.ErrorUtils && typeof g.ErrorUtils.setGlobalHandler === "function") {
+    const prevHandler =
+      typeof g.ErrorUtils.getGlobalHandler === "function" ? g.ErrorUtils.getGlobalHandler() : null;
+    g.ErrorUtils.setGlobalHandler((error, isFatal) => {
+      forceHideSplash();
+      if (isFatal) {
+        showBootDiagnosticScreen("global-fatal", error);
+        try {
+          if (typeof prevHandler === "function") prevHandler(error, false);
+        } catch {}
+        return;
+      }
+      try {
+        if (typeof prevHandler === "function") prevHandler(error, isFatal);
+      } catch {}
+    });
+  }
+} catch {}
+
+// Hard 3s failsafe: never allow SplashScreen.storyboard to hang indefinitely
+setTimeout(() => {
+  forceHideSplash();
+}, 3000);
+
+let currentStage = "1:install-early";
+try {
+  require("./src/polyfills/install-early");
+  bootStages.push(currentStage);
+
+  currentStage = "2:unistyles";
+  require("./src/styles/unistyles");
+  bootStages.push(currentStage);
+
+  currentStage = "3:metro-runtime";
+  require("@expo/metro-runtime");
+  bootStages.push(currentStage);
+
+  currentStage = "4:fast-refresh";
+  require("expo-router/build/fast-refresh");
+  bootStages.push(currentStage);
+
+  currentStage = "5:renderRootComponent-import";
+  const { renderRootComponent } = require("expo-router/build/renderRootComponent");
+  bootStages.push(currentStage);
+
+  currentStage = "6:watchdog";
+  const { startWatchdog } = require("./src/watchdog");
+  bootStages.push(currentStage);
+
+  currentStage = "7:root-app";
+  const { RootApp } = require("./src/root-app");
+  bootStages.push(currentStage);
+
+  currentStage = "8:start-and-render";
+  startWatchdog();
+  renderRootComponent(RootApp);
+  bootMounted = true;
+  bootStages.push(currentStage);
+} catch (err) {
+  showBootDiagnosticScreen(currentStage, err);
+}
+`;
+    fs.writeFileSync(indexTsPath, safeIndexTs, "utf8");
+    console.log("[hybrid] Replaced packages/app/index.ts with sequential boot + splash failsafe + diagnostic screen");
+  }
 }
 
 function patchAppConfig() {
@@ -495,9 +707,10 @@ function patchPodsAndPodfile() {
   if (fs.existsSync(propsPath)) {
     const props = JSON.parse(fs.readFileSync(propsPath, "utf8"));
     props["ios.deploymentTarget"] = targetVersion;
-    props["ios.buildReactNativeFromSource"] = "true";
+    // Keep default prebuilt React.framework + ReactNativeDependencies.framework (proven working on iOS 15.0.2 in v0.12.0!)
+    delete props["ios.buildReactNativeFromSource"];
     fs.writeFileSync(propsPath, JSON.stringify(props, null, 2) + "\n", "utf8");
-    console.log(`[patch] Updated Podfile.properties.json -> ios.deploymentTarget=${targetVersion}, buildReactNativeFromSource=true`);
+    console.log(`[patch] Updated Podfile.properties.json -> ios.deploymentTarget=${targetVersion} (using prebuilt React.framework like v0.12.0)`);
   }
 
   if (fs.existsSync(podfilePath)) {
@@ -819,7 +1032,7 @@ function patchCompactMobileUI() {
   const shiftProviderFile = path.join(srcRoot, "keyboard", "shift", "internal", "provider.ts");
   if (fs.existsSync(shiftProviderFile)) {
     const providerSrc = fs.readFileSync(shiftProviderFile, "utf8");
-    if (providerSrc.includes("const bottomInset = useSharedValue(insets.bottom);")) {
+    if (providerSrc.includes("const [targetShift, setTargetShift] = useState(0);")) {
       replaceExact(
         shiftProviderFile,
         `  const bottomInset = useSharedValue(insets.bottom);

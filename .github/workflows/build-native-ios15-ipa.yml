@@ -73,18 +73,12 @@ jobs:
 
       - name: Install CocoaPods
         working-directory: paseo-src/packages/app/ios
-        env:
-          RCT_USE_PREBUILT_RNCORE: "0"
-          RCT_USE_RN_DEP: "0"
         run: |
           pod repo update || true
           pod install --verbose
 
       - name: Build unsigned arm64 Release app (logs saved for debugging)
         working-directory: paseo-src/packages/app/ios
-        env:
-          RCT_USE_PREBUILT_RNCORE: "0"
-          RCT_USE_RN_DEP: "0"
         run: |
           set -o pipefail
           WORKSPACE=$(ls -d *.xcworkspace | head -n 1)
