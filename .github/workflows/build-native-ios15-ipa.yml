@@ -24,17 +24,9 @@ jobs:
       - name: Checkout patch scripts
         uses: actions/checkout@v4
 
-      - name: Select and inspect Xcode version
+      - name: Inspect available Xcode versions
         run: |
           ls -d /Applications/Xcode*.app || true
-          REF="${{ inputs.paseo_ref || 'v0.12.0' }}"
-          if [ "$REF" != "v0.12.0" ]; then
-            XCODE_26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
-            if [ -n "$XCODE_26" ]; then
-              echo "Selecting $XCODE_26 for $REF (Swift 6.2+ required by Expo 57)"
-              sudo xcode-select -s "$XCODE_26/Contents/Developer"
-            fi
-          fi
           xcodebuild -version
           swift --version
 
@@ -47,9 +39,18 @@ jobs:
         run: |
           git clone --depth 1 --branch "${{ inputs.paseo_ref || 'v0.12.0' }}" https://github.com/getpaseo/paseo.git paseo-src
 
+      - name: Apply Expo 54 hybrid downgrade if Expo 56/57+ (pre-install)
+        run: |
+          node scripts/patch-v0120-ios15.mjs pre-install paseo-src "${{ inputs.ios_target || '15.0' }}"
+
       - name: Install npm dependencies
         working-directory: paseo-src
-        run: npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+          else
+            npm install --legacy-peer-deps
+          fi
 
       - name: Build internal workspace dependencies
         working-directory: paseo-src

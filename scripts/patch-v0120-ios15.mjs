@@ -2,23 +2,195 @@ import fs from "node:fs";
 import path from "node:path";
 
 /**
- * Patches Paseo (v0.12.0 Expo 54 / RN 0.81.5 AND v0.18.x Expo 57 / RN 0.86.x)
+ * Patches Paseo (v0.12.0 natively, AND v0.13.0–v0.18.2 via Expo 54 / RN 0.81.5 hybrid downgrade)
  * to target iOS 15.0 for TrollStore unsigned IPA builds.
  *
  * Usage:
- *   node patch-v0120-ios15.mjs pre-prebuild <paseo-repo-dir> [ios-target]
+ *   node patch-v0120-ios15.mjs pre-install   <paseo-repo-dir> [ios-target]
+ *   node patch-v0120-ios15.mjs pre-prebuild  <paseo-repo-dir> [ios-target]
  *   node patch-v0120-ios15.mjs post-prebuild <paseo-repo-dir> [ios-target]
  */
 
 const [, , stage, repoDirArg, targetVersion = "15.0"] = process.argv;
 
 if (!stage || !repoDirArg) {
-  console.error("Usage: node patch-v0120-ios15.mjs <pre-prebuild|post-prebuild> <repoDir> [15.0]");
+  console.error("Usage: node patch-v0120-ios15.mjs <pre-install|pre-prebuild|post-prebuild> <repoDir> [15.0]");
   process.exit(1);
 }
 
 const repoDir = path.resolve(repoDirArg);
 const appDir = path.join(repoDir, "packages", "app");
+
+// Exact iOS 15.0-proven Expo 54 / RN 0.81.5 dependency stack from Paseo v0.12.0
+const EXPO54_APP_DEPS = {
+  "@react-native/normalize-colors": "^0.81.5",
+  "@shopify/react-native-skia": "2.2.12",
+  "expo": "^54.0.18",
+  "expo-asset": "~12.0.12",
+  "expo-audio": "~1.0.13",
+  "expo-build-properties": "^1.0.9",
+  "expo-camera": "~17.0.10",
+  "expo-clipboard": "~8.0.7",
+  "expo-constants": "~18.0.9",
+  "expo-crypto": "^15.0.8",
+  "expo-dev-client": "^6.0.15",
+  "expo-document-picker": "~14.0.8",
+  "expo-file-system": "~19.0.17",
+  "expo-haptics": "~15.0.7",
+  "expo-image": "~3.0.10",
+  "expo-image-manipulator": "~14.0.8",
+  "expo-image-picker": "^17.0.8",
+  "expo-keep-awake": "^15.0.7",
+  "expo-linking": "~8.0.8",
+  "expo-localization": "~17.0.9",
+  "expo-notifications": "^0.32.16",
+  "expo-router": "~6.0.13",
+  "expo-sharing": "^14.0.8",
+  "expo-splash-screen": "~31.0.10",
+  "expo-sqlite": "~16.0.10",
+  "expo-system-ui": "~6.0.7",
+  "react": "19.1.0",
+  "react-dom": "19.1.0",
+  "react-native": "0.81.5",
+  "react-native-gesture-handler": "~2.28.0",
+  "react-native-reanimated": "~4.3.1",
+  "react-native-safe-area-context": "~5.6.0",
+  "react-native-screens": "~4.16.0",
+  "react-native-svg": "^15.14.0",
+  "react-native-webview": "^13.16.0",
+  "react-native-worklets": "~0.8.3",
+};
+
+const EXPO54_ROOT_OVERRIDES = {
+  "expo": "^54.0.18",
+  "expo-router": "~6.0.13",
+  "react": "19.1.0",
+  "react-dom": "19.1.0",
+  "react-native": "0.81.5",
+  "react-native-gesture-handler": "~2.28.0",
+  "react-native-reanimated": "~4.3.1",
+  "react-native-worklets": "~0.8.3",
+};
+
+function needsExpo54HybridDowngrade() {
+  const appPkgPath = path.join(appDir, "package.json");
+  if (!fs.existsSync(appPkgPath)) return false;
+  const appPkg = JSON.parse(fs.readFileSync(appPkgPath, "utf8"));
+  const expoVer = appPkg.dependencies?.expo || "";
+  const m = expoVer.match(/(\d+)/);
+  return m ? Number(m[1]) >= 56 : false;
+}
+
+function patchPreInstallExpo54Hybrid() {
+  if (!needsExpo54HybridDowngrade()) {
+    console.log("[hybrid] Expo < 56 detected; skipping Expo 54 hybrid downgrade.");
+    return;
+  }
+  console.log("[hybrid] Expo 56/57+ detected (requires iOS 16.4+ Swift C++ Interop FRTs). Switching native shell to iOS 15.0-compatible Expo 54 + RN 0.81.5...");
+
+  // 1. Update packages/app/package.json
+  const appPkgPath = path.join(appDir, "package.json");
+  const appPkg = JSON.parse(fs.readFileSync(appPkgPath, "utf8"));
+  for (const [k, v] of Object.entries(EXPO54_APP_DEPS)) {
+    if (appPkg.dependencies && k in appPkg.dependencies) {
+      appPkg.dependencies[k] = v;
+    }
+  }
+  if (appPkg.devDependencies) {
+    delete appPkg.devDependencies["babel-preset-expo"];
+    if ("eslint-config-expo" in appPkg.devDependencies) {
+      appPkg.devDependencies["eslint-config-expo"] = "~10.0.0";
+    }
+    if ("@types/react" in appPkg.devDependencies) {
+      appPkg.devDependencies["@types/react"] = "~19.1.0";
+    }
+  }
+  fs.writeFileSync(appPkgPath, JSON.stringify(appPkg, null, 2) + "\n", "utf8");
+  console.log("[hybrid] Downgraded packages/app/package.json -> Expo 54 / RN 0.81.5 / React 19.1.0");
+
+  // 2. Update root package.json overrides & devDependencies
+  const rootPkgPath = path.join(repoDir, "package.json");
+  if (fs.existsSync(rootPkgPath)) {
+    const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, "utf8"));
+    rootPkg.overrides = { ...(rootPkg.overrides || {}), ...EXPO54_ROOT_OVERRIDES };
+    if (rootPkg.devDependencies?.["react-dom"]) rootPkg.devDependencies["react-dom"] = "19.1.0";
+    fs.writeFileSync(rootPkgPath, JSON.stringify(rootPkg, null, 2) + "\n", "utf8");
+    console.log("[hybrid] Updated root package.json overrides -> Expo 54 / RN 0.81.5");
+  }
+
+  // 3. Align react/react-native versions across sibling workspace package.json files
+  const pkgsDir = path.join(repoDir, "packages");
+  if (fs.existsSync(pkgsDir)) {
+    for (const ent of fs.readdirSync(pkgsDir, { withFileTypes: true })) {
+      if (!ent.isDirectory() || ent.name === "app") continue;
+      const pkgPath = path.join(pkgsDir, ent.name, "package.json");
+      if (!fs.existsSync(pkgPath)) continue;
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+      let changed = false;
+      for (const field of ["dependencies", "devDependencies"]) {
+        if (!pkg[field]) continue;
+        if (pkg[field].react === "19.2.3") { pkg[field].react = "19.1.0"; changed = true; }
+        if (pkg[field]["react-dom"] === "19.2.3") { pkg[field]["react-dom"] = "19.1.0"; changed = true; }
+        if (pkg[field]["react-native"] === "0.86.3") { pkg[field]["react-native"] = "0.81.5"; changed = true; }
+      }
+      if (changed) {
+        fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+        console.log(`[hybrid] Aligned React/RN versions in packages/${ent.name}/package.json`);
+      }
+    }
+  }
+
+  // 4. Remove stale lockfile so npm install resolves clean Expo 54 graph
+  const lockPath = path.join(repoDir, "package-lock.json");
+  if (fs.existsSync(lockPath)) {
+    fs.rmSync(lockPath, { force: true });
+    console.log("[hybrid] Removed package-lock.json for clean Expo 54 dependency resolution");
+  }
+
+  // 5. Remove patch-package patches targeting downgraded versions (57.x / 0.86.x / 4.5.x / 2.32.x / 19.2.x / 15.15.x)
+  const patchesDir = path.join(repoDir, "patches");
+  if (fs.existsSync(patchesDir)) {
+    const stalePatterns = [
+      /^expo-modules-core\+5[67]\./,
+      /^react-native\+0\.8[2-9]\./,
+      /^react-native-reanimated\+4\.[4-9]\./,
+      /^react-native-gesture-handler\+2\.3[0-9]\./,
+      /^react-dom\+19\.2\./,
+      /^react-native-svg\+15\.15\./,
+    ];
+    for (const file of fs.readdirSync(patchesDir)) {
+      if (stalePatterns.some((re) => re.test(file))) {
+        fs.rmSync(path.join(patchesDir, file), { force: true });
+        console.log(`[hybrid] Removed version-mismatched patch: patches/${file}`);
+      }
+    }
+  }
+
+  // 6. Revert the 2 small Expo 57 Swift API renames in packages/expo-two-way-audio/ios/ back to Expo 54
+  const twoWayModule = path.join(repoDir, "packages", "expo-two-way-audio", "ios", "ExpoTwoWayAudioModule.swift");
+  if (fs.existsSync(twoWayModule)) {
+    let src = fs.readFileSync(twoWayModule, "utf8");
+    const next = src
+      .replace(/promise\.legacyResolver/g, "promise.resolver")
+      .replace(/promise\.legacyRejecter/g, "promise.rejecter");
+    if (next !== src) {
+      fs.writeFileSync(twoWayModule, next, "utf8");
+      console.log("[hybrid] Reverted ExpoTwoWayAudioModule.swift promise resolver/rejecter -> Expo 54 API");
+    }
+  }
+  const micPerm = path.join(repoDir, "packages", "expo-two-way-audio", "ios", "MicrophonePermissionRequester.swift");
+  if (fs.existsSync(micPerm)) {
+    let src = fs.readFileSync(micPerm, "utf8");
+    const next = src.replace(
+      /log\.error\("""([\s\S]*?)"""\)/g,
+      'EXFatal(EXErrorWithMessage("""$1"""))'
+    );
+    if (next !== src) {
+      fs.writeFileSync(micPerm, next, "utf8");
+      console.log("[hybrid] Reverted MicrophonePermissionRequester.swift logger -> Expo 54 EXFatal API");
+    }
+  }
+}
 
 function patchAppConfig() {
   const configPath = path.join(appDir, "app.config.js");
@@ -34,8 +206,12 @@ function patchAppConfig() {
     );
   }
 
+  // Strip Expo 57-only config keys when running on Expo 54
+  src = src.replace(/\s*ios:\s*\{\s*enableSceneSupport:\s*true\s*\},\n?/g, "\n");
+  src = src.replace(/\s*autolinkingModuleResolution:\s*true,\n?/g, "\n");
+
   fs.writeFileSync(configPath, src, "utf8");
-  console.log(`[patch] Updated ${configPath} (ATS enabled; deployment target will be lowered post-prebuild)`);
+  console.log(`[patch] Updated ${configPath} (ATS enabled; Expo 57-only flags stripped; deployment target will be lowered post-prebuild)`);
 }
 
 function patchReactNativeMinIos() {
@@ -507,7 +683,9 @@ function patchCompactMobileUI() {
   }
 }
 
-if (stage === "pre-prebuild") {
+if (stage === "pre-install") {
+  patchPreInstallExpo54Hybrid();
+} else if (stage === "pre-prebuild") {
   patchAppConfig();
   patchCompactMobileUI();
   patchReactNativeMinIos();
