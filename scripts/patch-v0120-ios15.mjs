@@ -326,6 +326,32 @@ module.exports.configurePasteInputPodfile = configurePasteInputPodfile;
       console.log("[hybrid] Renamed PaseoTerminalView.swift `cursor` -> `terminalCursor` (RN 0.81 UIView.cursor compat)");
     }
   }
+
+  // 10. Rewrite Expo Router 57's `"expo-router/react-navigation"` subpath imports back to
+  // `"@react-navigation/native"` for Expo Router 6 (Expo 54).
+  const srcRoot = path.join(appDir, "src");
+  let rewrittenCount = 0;
+  function walkSrcForRouterSubpath(dir) {
+    if (!fs.existsSync(dir)) return;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walkSrcForRouterSubpath(full);
+      } else if (ent.name.endsWith(".ts") || ent.name.endsWith(".tsx")) {
+        const src = fs.readFileSync(full, "utf8");
+        if (!src.includes("expo-router/react-navigation")) continue;
+        const next = src.replace(/(['"])expo-router\/react-navigation\1/g, `$1@react-navigation/native$1`);
+        if (next !== src) {
+          fs.writeFileSync(full, next, "utf8");
+          rewrittenCount++;
+        }
+      }
+    }
+  }
+  walkSrcForRouterSubpath(srcRoot);
+  if (rewrittenCount > 0) {
+    console.log(`[hybrid] Rewrote "expo-router/react-navigation" -> "@react-navigation/native" in ${rewrittenCount} file(s)`);
+  }
 }
 
 function patchAppConfig() {
