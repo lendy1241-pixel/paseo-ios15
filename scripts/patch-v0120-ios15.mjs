@@ -23,27 +23,9 @@ function patchAppConfig() {
   const configPath = path.join(appDir, "app.config.js");
   let src = fs.readFileSync(configPath, "utf8");
 
-  // 1. Inject ios.deploymentTarget into expo-build-properties
-  const buildPropsMarker = '"expo-build-properties",\n        {\n          android: {';
-  const buildPropsMarkerCRLF = '"expo-build-properties",\r\n        {\r\n          android: {';
-  if (src.includes(buildPropsMarker)) {
-    src = src.replace(
-      buildPropsMarker,
-      `"expo-build-properties",\n        {\n          ios: {\n            deploymentTarget: "${targetVersion}",\n          },\n          android: {`
-    );
-  } else if (src.includes(buildPropsMarkerCRLF)) {
-    src = src.replace(
-      buildPropsMarkerCRLF,
-      `"expo-build-properties",\r\n        {\r\n          ios: {\r\n            deploymentTarget: "${targetVersion}",\r\n          },\r\n          android: {`
-    );
-  } else if (!src.includes("deploymentTarget")) {
-    src = src.replace(
-      /("expo-build-properties",\s*\{)/,
-      `$1\n          ios: { deploymentTarget: "${targetVersion}" },`
-    );
-  }
-
-  // 2. Allow LAN HTTP/WebSocket in iOS ATS + add Local Network usage description
+  // Do NOT set ios.deploymentTarget < 15.1 in expo-build-properties because
+  // expo-build-properties validates >= 15.1 during prebuild. We lower Podfile/pbxproj in post-prebuild.
+  // Allow LAN HTTP/WebSocket in iOS ATS + add Local Network usage description
   if (!src.includes("NSAppTransportSecurity")) {
     src = src.replace(
       /ITSAppUsesNonExemptEncryption:\s*false,/,
@@ -52,7 +34,7 @@ function patchAppConfig() {
   }
 
   fs.writeFileSync(configPath, src, "utf8");
-  console.log(`[patch] Updated ${configPath} -> deploymentTarget=${targetVersion}`);
+  console.log(`[patch] Updated ${configPath} (ATS enabled; deployment target will be lowered post-prebuild)`);
 }
 
 function patchReactNativeMinIos() {
@@ -72,6 +54,29 @@ function patchReactNativeMinIos() {
       console.log(`[patch] Lowered min_ios_version_supported in ${rbPath} -> ${targetVersion}`);
     }
   }
+
+  // Also lower any podspecs under packages/ or node_modules/ that hardcode :ios => '15.1'
+  function walkPodspecs(dir, depth = 0) {
+    if (depth > 4 || !fs.existsSync(dir)) return;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (ent.name === ".git" || ent.name === "build" || ent.name === "Pods") continue;
+        walkPodspecs(full, depth + 1);
+      } else if (ent.name.endsWith(".podspec")) {
+        let content = fs.readFileSync(full, "utf8");
+        const replaced = content
+          .replace(/(:ios\s*=>\s*['"])15\.[1-9](['"])/g, `$1${targetVersion}$2`)
+          .replace(/(platform\s*=\s*:ios,\s*['"])15\.[1-9](['"])/g, `$1${targetVersion}$2`);
+        if (replaced !== content) {
+          fs.writeFileSync(full, replaced, "utf8");
+          console.log(`[patch] Lowered podspec iOS floor in ${path.relative(repoDir, full)} -> ${targetVersion}`);
+        }
+      }
+    }
+  }
+  walkPodspecs(path.join(repoDir, "packages"));
+  walkPodspecs(path.join(repoDir, "node_modules"));
 }
 
 function patchPodsAndPodfile() {

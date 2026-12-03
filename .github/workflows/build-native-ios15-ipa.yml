@@ -55,7 +55,7 @@ jobs:
         env:
           APP_VARIANT: production
           CI: "1"
-        run: npx expo prebuild --platform ios --clean --non-interactive --no-install
+        run: npx expo prebuild --platform ios --clean --no-install
 
       - name: Apply iOS ${{ inputs.ios_target || '15.0' }} Podfile & PBXProj patches
         run: |
