@@ -57,8 +57,14 @@ const EXPO54_APP_DEPS = {
   "react-native-safe-area-context": "~5.6.0",
   "react-native-screens": "~4.16.0",
   "react-native-svg": "^15.14.0",
+  "react-native-unistyles": "3.2.4",
   "react-native-webview": "^13.16.0",
   "react-native-worklets": "~0.8.3",
+  "@legendapp/list": "3.7.1",
+  "@gorhom/bottom-sheet": "5.2.14",
+  "@gorhom/portal": "1.0.14",
+  "react-native-draggable-flatlist": "4.0.3",
+  "mermaid": "11.16.0",
 };
 
 const EXPO54_ROOT_OVERRIDES = {
@@ -69,7 +75,10 @@ const EXPO54_ROOT_OVERRIDES = {
   "react-native": "0.81.5",
   "react-native-gesture-handler": "~2.28.0",
   "react-native-reanimated": "~4.3.1",
+  "react-native-unistyles": "3.2.4",
   "react-native-worklets": "~0.8.3",
+  "@legendapp/list": "3.7.1",
+  "mermaid": "11.16.0",
 };
 
 function needsExpo54HybridDowngrade() {
