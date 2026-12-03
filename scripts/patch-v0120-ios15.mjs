@@ -287,6 +287,17 @@ module.exports.configurePasteInputPodfile = configurePasteInputPodfile;
     fs.writeFileSync(pastePluginPath, expo54PastePlugin, "utf8");
     console.log("[hybrid] Replaced plugins/with-paste-input.js -> Expo 54 AppDelegate version");
   }
+
+  // 8. Make Expo 57 SceneDelegate-dependent paseo-hardware-keyboard/app.plugin.js a no-op on Expo 54
+  const hwKbdPluginPath = path.join(appDir, "modules", "paseo-hardware-keyboard", "app.plugin.js");
+  if (fs.existsSync(hwKbdPluginPath)) {
+    fs.writeFileSync(
+      hwKbdPluginPath,
+      "module.exports = function withHardwareKeyboardWindow(config) { return config; };\nmodule.exports.configureHardwareKeyboardAppDelegate = (s) => s;\n",
+      "utf8"
+    );
+    console.log("[hybrid] Patched paseo-hardware-keyboard/app.plugin.js -> Expo 54 no-op");
+  }
 }
 
 function patchAppConfig() {
