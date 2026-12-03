@@ -24,10 +24,19 @@ jobs:
       - name: Checkout patch scripts
         uses: actions/checkout@v4
 
-      - name: Inspect available Xcode versions
+      - name: Select and inspect Xcode version
         run: |
           ls -d /Applications/Xcode*.app || true
+          REF="${{ inputs.paseo_ref || 'v0.12.0' }}"
+          if [ "$REF" != "v0.12.0" ]; then
+            XCODE_26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$XCODE_26" ]; then
+              echo "Selecting $XCODE_26 for $REF (Swift 6.2+ required by Expo 57)"
+              sudo xcode-select -s "$XCODE_26/Contents/Developer"
+            fi
+          fi
           xcodebuild -version
+          swift --version
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4

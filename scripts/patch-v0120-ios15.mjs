@@ -115,6 +115,38 @@ function patchReactNativeMinIos() {
   walkPodspecs(path.join(repoDir, "packages"));
   walkPodspecs(path.join(repoDir, "node_modules"));
   walkPodspecs(path.join(appDir, "node_modules"));
+
+  // 4. Lower SwiftPM Package.swift iOS platform floor & expo-modules-jsi build script deployment targets
+  function walkSwiftPM(dir, depth = 0) {
+    if (depth > 5 || !fs.existsSync(dir)) return;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (ent.name === ".git" || ent.name === "DerivedData" || ent.name === ".build") continue;
+        walkSwiftPM(full, depth + 1);
+      } else if (ent.name === "Package.swift") {
+        const src = fs.readFileSync(full, "utf8");
+        const updated = src
+          .replace(/\.iOS\(\s*\.v1[6-9]\s*\)/g, `.iOS(.v15)`)
+          .replace(/\.iOS\(\s*["'](15\.[1-9]|1[6-9](?:\.[0-9]+)?)["']\s*\)/g, `.iOS("${targetVersion}")`);
+        if (updated !== src) {
+          fs.writeFileSync(full, updated, "utf8");
+          console.log(`[patch] Lowered Package.swift iOS floor in ${path.relative(repoDir, full)} -> ${targetVersion}`);
+        }
+      } else if (ent.name.endsWith(".sh") && full.includes("expo-modules-jsi")) {
+        const src = fs.readFileSync(full, "utf8");
+        const updated = src.replace(/(IPHONEOS_DEPLOYMENT_TARGET=)(['"]?)(15\.[1-9]|1[6-9](?:\.[0-9]+)?)\2/g, `$1$2${targetVersion}$2`);
+        if (updated !== src) {
+          fs.writeFileSync(full, updated, "utf8");
+          console.log(`[patch] Lowered deployment target in ${path.relative(repoDir, full)} -> ${targetVersion}`);
+        }
+      }
+    }
+  }
+  walkSwiftPM(path.join(repoDir, "node_modules", "expo-modules-jsi"));
+  walkSwiftPM(path.join(repoDir, "node_modules", "expo-modules-core"));
+  walkSwiftPM(path.join(repoDir, "node_modules", "expo"));
+  walkSwiftPM(path.join(appDir, "ios"));
 }
 
 function patchPodsAndPodfile() {
