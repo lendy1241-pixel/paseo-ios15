@@ -1,0 +1,52 @@
+name: Build Paseo iOS 15 TrollStore IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ios-shell/**"
+      - ".github/workflows/build-trollstore-ipa.yml"
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios-shell
+        run: xcodegen generate
+
+      - name: Build unsigned arm64 Release app
+        working-directory: ios-shell
+        run: |
+          xcodebuild \
+            -project PaseoIOS15.xcodeproj \
+            -scheme PaseoIOS15 \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build" \
+            build
+
+      - name: Package TrollStore IPA
+        working-directory: ios-shell
+        run: |
+          mkdir -p Payload
+          cp -r build/Paseo.app Payload/Paseo.app
+          zip -qry Paseo-iOS15-TrollStore.ipa Payload
+          ls -lh Paseo-iOS15-TrollStore.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Paseo-iOS15-TrollStore-IPA
+          path: ios-shell/Paseo-iOS15-TrollStore.ipa

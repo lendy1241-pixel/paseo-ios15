@@ -1,0 +1,136 @@
+name: Build Paseo Native iOS 15.0 TrollStore IPA (v0.12.0 Downgrade)
+
+on:
+  workflow_dispatch:
+    inputs:
+      paseo_ref:
+        description: "Paseo git tag/commit (v0.12.0 is the last Expo 54 / RN 0.81 release)"
+        required: true
+        default: "v0.12.0"
+      ios_target:
+        description: "iOS minimum deployment target (15.0 for iOS 15.0.2)"
+        required: true
+        default: "15.0"
+      upload_temp_link:
+        description: "Also upload unsigned IPA to litterbox.catbox.moe (72h temp direct link)"
+        type: boolean
+        default: true
+
+jobs:
+  build-native-ios15:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout patch scripts
+        uses: actions/checkout@v4
+
+      - name: Inspect available Xcode versions
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          xcodebuild -version
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Clone Paseo ${{ inputs.paseo_ref || 'v0.12.0' }}
+        run: |
+          git clone --depth 1 --branch "${{ inputs.paseo_ref || 'v0.12.0' }}" https://github.com/getpaseo/paseo.git paseo-src
+
+      - name: Install npm dependencies
+        working-directory: paseo-src
+        run: npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+
+      - name: Build internal workspace dependencies
+        working-directory: paseo-src
+        run: npm run build:protocol && npm run build:app-deps
+
+      - name: Apply iOS ${{ inputs.ios_target || '15.0' }} pre-prebuild patches
+        run: |
+          node scripts/patch-v0120-ios15.mjs pre-prebuild paseo-src "${{ inputs.ios_target || '15.0' }}"
+
+      - name: Run Expo prebuild (iOS, skip pod install first)
+        working-directory: paseo-src/packages/app
+        env:
+          APP_VARIANT: production
+          CI: "1"
+        run: npx expo prebuild --platform ios --clean --non-interactive --no-install
+
+      - name: Apply iOS ${{ inputs.ios_target || '15.0' }} Podfile & PBXProj patches
+        run: |
+          node scripts/patch-v0120-ios15.mjs post-prebuild paseo-src "${{ inputs.ios_target || '15.0' }}"
+
+      - name: Install CocoaPods
+        working-directory: paseo-src/packages/app/ios
+        run: |
+          pod repo update || true
+          pod install --verbose
+
+      - name: Build unsigned arm64 Release app (logs saved for debugging)
+        working-directory: paseo-src/packages/app/ios
+        run: |
+          set -o pipefail
+          WORKSPACE=$(ls -d *.xcworkspace | head -n 1)
+          SCHEME=$(basename "$WORKSPACE" .xcworkspace)
+          echo "Building workspace=$WORKSPACE scheme=$SCHEME"
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            ARCHS=arm64 \
+            IPHONEOS_DEPLOYMENT_TARGET="${{ inputs.ios_target || '15.0' }}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build-release" \
+            build 2>&1 | tee "$GITHUB_WORKSPACE/xcodebuild.log"
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-failure-log
+          path: xcodebuild.log
+          if-no-files-found: ignore
+
+      - name: Package ad-hoc signed TrollStore IPA & verify minos 15.0
+        working-directory: paseo-src/packages/app/ios
+        run: |
+          APP_PATH=$(find build-release -maxdepth 2 -name "*.app" | head -n 1)
+          echo "Found app: $APP_PATH"
+          /usr/libexec/PlistBuddy -c "Set :MinimumOSVersion ${{ inputs.ios_target || '15.0' }}" "$APP_PATH/Info.plist" || true
+          echo "=== Info.plist MinimumOSVersion ==="
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP_PATH/Info.plist"
+          BIN_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP_PATH/Info.plist")
+          echo "=== otool -l minos check ==="
+          otool -l "$APP_PATH/$BIN_NAME" | grep -A 3 LC_BUILD_VERSION || true
+          codesign --force --deep --sign - "$APP_PATH"
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          IPA_NAME="Paseo-${{ inputs.paseo_ref || 'v0.12.0' }}-iOS${{ inputs.ios_target || '15.0' }}-TrollStore.ipa"
+          zip -qry "$GITHUB_WORKSPACE/$IPA_NAME" Payload
+          ls -lh "$GITHUB_WORKSPACE/$IPA_NAME"
+          echo "IPA_PATH=$GITHUB_WORKSPACE/$IPA_NAME" >> "$GITHUB_ENV"
+          echo "IPA_NAME=$IPA_NAME" >> "$GITHUB_ENV"
+
+      - name: Upload IPA to GitHub Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Paseo-Native-iOS15-TrollStore-IPA
+          path: ${{ env.IPA_PATH }}
+
+      - name: Upload IPA to temporary direct-download link (72h)
+        if: ${{ inputs.upload_temp_link }}
+        run: |
+          URL=$(curl -fsSL -F "reqtype=fileupload" -F "time=72h" -F "fileToUpload=@${IPA_PATH}" https://litterbox.catbox.moe/resources/internals/api.php)
+          echo "=============================================="
+          echo "Temporary 72h Direct Download Link:"
+          echo "$URL"
+          echo "=============================================="
+          echo "### Paseo Native iOS 15 IPA (72h Temp Link)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- File: \`$IPA_NAME\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Direct URL: $URL" >> "$GITHUB_STEP_SUMMARY"

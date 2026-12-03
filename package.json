@@ -1,0 +1,12 @@
+{
+  "name": "paseo-ios15-compat",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "iOS 15.0.2 (Safari 15.0 / TrollStore) compatibility proxy, polyfills, and WKWebView shell for Paseo",
+  "scripts": {
+    "start": "node server.mjs",
+    "start:relay": "node server.mjs --mode relay",
+    "test": "node test/verify.mjs"
+  }
+}

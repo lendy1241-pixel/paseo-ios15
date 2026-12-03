@@ -1,0 +1,26 @@
+name: PaseoIOS15
+options:
+  bundleIdPrefix: sh.paseo.ios15
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "15.4"
+
+targets:
+  PaseoIOS15:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: sh.paseo.ios15.shell
+        PRODUCT_NAME: Paseo
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""
+        INFOPLIST_FILE: Sources/Info.plist

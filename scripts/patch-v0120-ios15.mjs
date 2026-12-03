@@ -1,0 +1,160 @@
+import fs from "node:fs";
+import path from "node:path";
+
+/**
+ * Patches Paseo v0.12.0 (Expo 54 / RN 0.81.5) to target iOS 15.0 for TrollStore unsigned IPA builds.
+ *
+ * Usage:
+ *   node patch-v0120-ios15.mjs pre-prebuild <paseo-repo-dir> [ios-target]
+ *   node patch-v0120-ios15.mjs post-prebuild <paseo-repo-dir> [ios-target]
+ */
+
+const [, , stage, repoDirArg, targetVersion = "15.0"] = process.argv;
+
+if (!stage || !repoDirArg) {
+  console.error("Usage: node patch-v0120-ios15.mjs <pre-prebuild|post-prebuild> <repoDir> [15.0]");
+  process.exit(1);
+}
+
+const repoDir = path.resolve(repoDirArg);
+const appDir = path.join(repoDir, "packages", "app");
+
+function patchAppConfig() {
+  const configPath = path.join(appDir, "app.config.js");
+  let src = fs.readFileSync(configPath, "utf8");
+
+  // 1. Inject ios.deploymentTarget into expo-build-properties
+  const buildPropsMarker = '"expo-build-properties",\n        {\n          android: {';
+  const buildPropsMarkerCRLF = '"expo-build-properties",\r\n        {\r\n          android: {';
+  if (src.includes(buildPropsMarker)) {
+    src = src.replace(
+      buildPropsMarker,
+      `"expo-build-properties",\n        {\n          ios: {\n            deploymentTarget: "${targetVersion}",\n          },\n          android: {`
+    );
+  } else if (src.includes(buildPropsMarkerCRLF)) {
+    src = src.replace(
+      buildPropsMarkerCRLF,
+      `"expo-build-properties",\r\n        {\r\n          ios: {\r\n            deploymentTarget: "${targetVersion}",\r\n          },\r\n          android: {`
+    );
+  } else if (!src.includes("deploymentTarget")) {
+    src = src.replace(
+      /("expo-build-properties",\s*\{)/,
+      `$1\n          ios: { deploymentTarget: "${targetVersion}" },`
+    );
+  }
+
+  // 2. Allow LAN HTTP/WebSocket in iOS ATS + add Local Network usage description
+  if (!src.includes("NSAppTransportSecurity")) {
+    src = src.replace(
+      /ITSAppUsesNonExemptEncryption:\s*false,/,
+      `ITSAppUsesNonExemptEncryption: false,\n        NSAppTransportSecurity: { NSAllowsArbitraryLoads: true, NSAllowsLocalNetworking: true },\n        NSLocalNetworkUsageDescription: "Paseo connects to your local daemon over LAN.",`
+    );
+  }
+
+  fs.writeFileSync(configPath, src, "utf8");
+  console.log(`[patch] Updated ${configPath} -> deploymentTarget=${targetVersion}`);
+}
+
+function patchReactNativeMinIos() {
+  const candidates = [
+    path.join(repoDir, "node_modules", "react-native", "scripts", "react_native_pods.rb"),
+    path.join(appDir, "node_modules", "react-native", "scripts", "react_native_pods.rb"),
+  ];
+  for (const rbPath of candidates) {
+    if (!fs.existsSync(rbPath)) continue;
+    let src = fs.readFileSync(rbPath, "utf8");
+    const updated = src.replace(
+      /(def\s+min_ios_version_supported\s*\n\s*return\s+['"])([0-9.]+)(['"])/m,
+      `$1${targetVersion}$3`
+    );
+    if (updated !== src) {
+      fs.writeFileSync(rbPath, updated, "utf8");
+      console.log(`[patch] Lowered min_ios_version_supported in ${rbPath} -> ${targetVersion}`);
+    }
+  }
+}
+
+function patchPodsAndPodfile() {
+  const iosDir = path.join(appDir, "ios");
+  const podfilePath = path.join(iosDir, "Podfile");
+  const propsPath = path.join(iosDir, "Podfile.properties.json");
+
+  if (fs.existsSync(propsPath)) {
+    const props = JSON.parse(fs.readFileSync(propsPath, "utf8"));
+    props["ios.deploymentTarget"] = targetVersion;
+    fs.writeFileSync(propsPath, JSON.stringify(props, null, 2) + "\n", "utf8");
+    console.log(`[patch] Updated Podfile.properties.json -> ios.deploymentTarget=${targetVersion}`);
+  }
+
+  if (fs.existsSync(podfilePath)) {
+    let podfile = fs.readFileSync(podfilePath, "utf8");
+
+    // Force top-level platform :ios to targetVersion
+    podfile = podfile.replace(
+      /platform\s+:ios,\s*podfile_properties\['ios\.deploymentTarget'\]\s*\|\|\s*['"][0-9.]+['"]/,
+      `platform :ios, '${targetVersion}'`
+    );
+    podfile = podfile.replace(
+      /platform\s+:ios,\s*min_ios_version_supported/,
+      `platform :ios, '${targetVersion}'`
+    );
+
+    // Inject post_install clamping for all pod targets & unsigned builds
+    const clampSnippet = `
+    # [paseo-ios15-patch] Clamp all targets to iOS ${targetVersion} & disable code signing
+    installer.pods_project.targets.each do |t|
+      t.build_configurations.each do |cfg|
+        cfg.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '${targetVersion}'
+        cfg.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
+        cfg.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'
+        cfg.build_settings['CODE_SIGN_IDENTITY'] = ''
+      end
+    end
+    installer.generated_projects.each do |proj|
+      proj.targets.each do |t|
+        t.build_configurations.each do |cfg|
+          cfg.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '${targetVersion}'
+        end
+      end
+    end
+`;
+
+    if (!podfile.includes("[paseo-ios15-patch]")) {
+      if (podfile.includes("post_install do |installer|")) {
+        podfile = podfile.replace(
+          "post_install do |installer|",
+          `post_install do |installer|${clampSnippet}`
+        );
+      } else {
+        podfile += `\npost_install do |installer|${clampSnippet}end\n`;
+      }
+    }
+
+    fs.writeFileSync(podfilePath, podfile, "utf8");
+    console.log(`[patch] Updated ${podfilePath} -> platform :ios, '${targetVersion}' + post_install clamp`);
+  }
+
+  // Clamp PBXProj deployment target too
+  const xcodeprojs = fs.existsSync(iosDir)
+    ? fs.readdirSync(iosDir).filter((f) => f.endsWith(".xcodeproj"))
+    : [];
+  for (const proj of xcodeprojs) {
+    const pbx = path.join(iosDir, proj, "project.pbxproj");
+    if (!fs.existsSync(pbx)) continue;
+    let content = fs.readFileSync(pbx, "utf8");
+    content = content.replace(/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;/g, `IPHONEOS_DEPLOYMENT_TARGET = ${targetVersion};`);
+    fs.writeFileSync(pbx, content, "utf8");
+    console.log(`[patch] Clamped IPHONEOS_DEPLOYMENT_TARGET in ${pbx} -> ${targetVersion}`);
+  }
+}
+
+if (stage === "pre-prebuild") {
+  patchAppConfig();
+  patchReactNativeMinIos();
+} else if (stage === "post-prebuild") {
+  patchReactNativeMinIos();
+  patchPodsAndPodfile();
+} else {
+  console.error(`Unknown stage: ${stage}`);
+  process.exit(1);
+}
