@@ -80,12 +80,12 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
+            -derivedDataPath "$PWD/DerivedData" \
             ARCHS=arm64 \
             IPHONEOS_DEPLOYMENT_TARGET="${{ inputs.ios_target || '15.0' }}" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            CONFIGURATION_BUILD_DIR="$PWD/build-release" \
             build 2>&1 | tee "$GITHUB_WORKSPACE/xcodebuild.log"
 
       - name: Upload build log on failure
@@ -99,7 +99,7 @@ jobs:
       - name: Package ad-hoc signed TrollStore IPA & verify minos 15.0
         working-directory: paseo-src/packages/app/ios
         run: |
-          APP_PATH=$(find build-release -maxdepth 2 -name "*.app" | head -n 1)
+          APP_PATH=$(find DerivedData/Build/Products/Release-iphoneos -maxdepth 2 -name "*.app" | head -n 1)
           echo "Found app: $APP_PATH"
           /usr/libexec/PlistBuddy -c "Set :MinimumOSVersion ${{ inputs.ios_target || '15.0' }}" "$APP_PATH/Info.plist" || true
           echo "=== Info.plist MinimumOSVersion ==="
