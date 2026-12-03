@@ -63,12 +63,18 @@ jobs:
 
       - name: Install CocoaPods
         working-directory: paseo-src/packages/app/ios
+        env:
+          RCT_USE_PREBUILT_RNCORE: "0"
+          RCT_USE_RN_DEP: "0"
         run: |
           pod repo update || true
           pod install --verbose
 
       - name: Build unsigned arm64 Release app (logs saved for debugging)
         working-directory: paseo-src/packages/app/ios
+        env:
+          RCT_USE_PREBUILT_RNCORE: "0"
+          RCT_USE_RN_DEP: "0"
         run: |
           set -o pipefail
           WORKSPACE=$(ls -d *.xcworkspace | head -n 1)
@@ -105,8 +111,19 @@ jobs:
           echo "=== Info.plist MinimumOSVersion ==="
           /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP_PATH/Info.plist"
           BIN_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP_PATH/Info.plist")
-          echo "=== otool -l minos check ==="
+          echo "=== otool -l minos check (main binary) ==="
           otool -l "$APP_PATH/$BIN_NAME" | grep -A 3 LC_BUILD_VERSION || true
+          if [ -d "$APP_PATH/Frameworks" ]; then
+            echo "=== otool -l minos check (embedded frameworks) ==="
+            for fw in "$APP_PATH"/Frameworks/*.framework; do
+              [ -d "$fw" ] || continue
+              fw_name=$(basename "$fw" .framework)
+              if [ -f "$fw/$fw_name" ]; then
+                echo "--- $fw_name ---"
+                otool -l "$fw/$fw_name" | grep -A 3 LC_BUILD_VERSION || true
+              fi
+            done
+          fi
           codesign --force --deep --sign - "$APP_PATH"
           rm -rf Payload
           mkdir -p Payload

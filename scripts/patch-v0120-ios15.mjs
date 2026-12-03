@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 /**
- * Patches Paseo v0.12.0 (Expo 54 / RN 0.81.5) to target iOS 15.0 for TrollStore unsigned IPA builds.
+ * Patches Paseo (v0.12.0 Expo 54 / RN 0.81.5 AND v0.18.x Expo 57 / RN 0.86.x)
+ * to target iOS 15.0 for TrollStore unsigned IPA builds.
  *
  * Usage:
  *   node patch-v0120-ios15.mjs pre-prebuild <paseo-repo-dir> [ios-target]
@@ -47,7 +48,7 @@ function patchReactNativeMinIos() {
         walkRb(full, depth + 1);
       } else if (ent.name.endsWith(".rb")) {
         const src = fs.readFileSync(full, "utf8");
-        if (!src.includes("min_ios_version_supported") && !src.includes("15.1")) continue;
+        if (!/min_ios_version_supported|MIN_IOS_VERSION_SUPPORTED/i.test(src)) continue;
         const updated = src
           .replace(/(def\s+(?:self\.)?min_ios_version_supported[^\n]*\n\s*(?:return\s+)?['"])([0-9.]+)(['"])/gm, `$1${targetVersion}$3`)
           .replace(/(MIN_IOS_VERSION_SUPPORTED\s*=\s*['"])([0-9.]+)(['"])/g, `$1${targetVersion}$3`);
@@ -70,8 +71,8 @@ function patchReactNativeMinIos() {
       if (ent.isDirectory()) walkJs(full, depth + 1);
       else if (ent.name.endsWith(".js") || ent.name.endsWith(".rb")) {
         const src = fs.readFileSync(full, "utf8");
-        if (src.includes("15.1") && src.includes("ios")) {
-          const updated = src.replace(/(:ios\s*=>\s*['"])15\.1(['"])/g, `$1${targetVersion}$2`);
+        if (src.includes("ios") && /(15\.[1-9]|1[6-9](?:\.[0-9]+)?)/.test(src)) {
+          const updated = src.replace(/(:ios\s*=>\s*['"])(15\.[1-9]|1[6-9](?:\.[0-9]+)?)(['"])/g, `$1${targetVersion}$3`);
           if (updated !== src) {
             fs.writeFileSync(full, updated, "utf8");
             console.log(`[patch] Lowered codegen template in ${path.relative(repoDir, full)} -> ${targetVersion}`);
@@ -96,7 +97,7 @@ function patchReactNativeMinIos() {
         let changed = false;
         const patchedLines = lines.map((line) => {
           if (/(ios|platform|deployment)/i.test(line)) {
-            const next = line.replace(/(['"])(15\.[1-9]|16\.[0-9])\1/g, `$1${targetVersion}$1`);
+            const next = line.replace(/(['"])(15\.[1-9]|1[6-9](?:\.[0-9]+)?)\1/g, `$1${targetVersion}$1`);
             if (next !== line) {
               changed = true;
               return next;
@@ -124,8 +125,9 @@ function patchPodsAndPodfile() {
   if (fs.existsSync(propsPath)) {
     const props = JSON.parse(fs.readFileSync(propsPath, "utf8"));
     props["ios.deploymentTarget"] = targetVersion;
+    props["ios.buildReactNativeFromSource"] = "true";
     fs.writeFileSync(propsPath, JSON.stringify(props, null, 2) + "\n", "utf8");
-    console.log(`[patch] Updated Podfile.properties.json -> ios.deploymentTarget=${targetVersion}`);
+    console.log(`[patch] Updated Podfile.properties.json -> ios.deploymentTarget=${targetVersion}, buildReactNativeFromSource=true`);
   }
 
   if (fs.existsSync(podfilePath)) {
@@ -151,13 +153,9 @@ end
       podfile = specClampHeader + podfile;
     }
 
-    // Force top-level platform :ios to targetVersion
+    // Force top-level platform :ios to targetVersion (covers podfile_properties, min_ios_version_supported, or hardcoded versions)
     podfile = podfile.replace(
-      /platform\s+:ios,\s*podfile_properties\['ios\.deploymentTarget'\]\s*\|\|\s*['"][0-9.]+['"]/,
-      `platform :ios, '${targetVersion}'`
-    );
-    podfile = podfile.replace(
-      /platform\s+:ios,\s*min_ios_version_supported/,
+      /^platform\s+:ios\s*,.*$/m,
       `platform :ios, '${targetVersion}'`
     );
 
@@ -222,6 +220,21 @@ function replaceExact(filePath, target, replacement, label) {
   console.log(`[ui-patch] Applied ${label} -> ${path.relative(repoDir, filePath)}`);
 }
 
+function replaceOneOf(filePath, candidates, label) {
+  let src = fs.readFileSync(filePath, "utf8");
+  const normalizedSrc = src.replace(/\r\n/g, "\n");
+  for (const { target, replacement } of candidates) {
+    const normalizedTarget = target.replace(/\r\n/g, "\n");
+    if (normalizedSrc.includes(normalizedTarget)) {
+      const updated = normalizedSrc.replace(normalizedTarget, replacement);
+      fs.writeFileSync(filePath, updated, "utf8");
+      console.log(`[ui-patch] Applied ${label} -> ${path.relative(repoDir, filePath)}`);
+      return;
+    }
+  }
+  throw new Error(`[ui-patch] None of ${candidates.length} targets matched for ${label} in ${filePath}`);
+}
+
 function patchCompactMobileUI() {
   const srcRoot = path.join(appDir, "src");
   if (!fs.existsSync(srcRoot)) {
@@ -247,10 +260,18 @@ function patchCompactMobileUI() {
 
   // 2. Pull compact header closer to status bar (save dead gap under notch)
   const compactHeaderFile = path.join(srcRoot, "components", "headers", "compact-header.tsx");
-  replaceExact(
+  replaceOneOf(
     compactHeaderFile,
-    "() => [styles.root, { paddingTop: insets.top + HEADER_TOP_PADDING_MOBILE }],",
-    "() => [styles.root, { paddingTop: Math.max(0, insets.top - 4) + HEADER_TOP_PADDING_MOBILE }],",
+    [
+      {
+        target: "() => [styles.root, { paddingTop: insets.top + HEADER_TOP_PADDING_MOBILE }],",
+        replacement: "() => [styles.root, { paddingTop: Math.max(0, insets.top - 4) + HEADER_TOP_PADDING_MOBILE }],",
+      },
+      {
+        target: "paddingTop: insets.top + (usesTitlebarHeight ? 0 : HEADER_TOP_PADDING_MOBILE),",
+        replacement: "paddingTop: Math.max(0, insets.top - 4) + (usesTitlebarHeight ? 0 : HEADER_TOP_PADDING_MOBILE),",
+      },
+    ],
     "CompactHeader top safe-area trim -4pt"
   );
 
@@ -272,11 +293,19 @@ function patchCompactMobileUI() {
     "export const TURN_FOOTER_BOTTOM_SPACING = SPACING[2];",
     "TURN_FOOTER_BOTTOM_SPACING SPACING[8]->SPACING[2]"
   );
-  replaceExact(
+  replaceOneOf(
     turnFooterFile,
-    "marginTop: theme.spacing[2] + 5,",
-    "marginTop: theme.spacing[1.5],",
-    "turnFooterRow marginTop 13->6"
+    [
+      {
+        target: "marginTop: theme.spacing[2] + 5,",
+        replacement: "marginTop: theme.spacing[1.5],",
+      },
+      {
+        target: "marginTop: theme.spacing[4] + theme.spacing[1],",
+        replacement: "marginTop: theme.spacing[1.5],",
+      },
+    ],
+    "turnFooterRow marginTop -> 6"
   );
 
   // 5. Tighten mobile chat horizontal padding slightly for wider reading width
@@ -294,18 +323,28 @@ function patchCompactMobileUI() {
     "AgentStream listContentContainer.xs horizontal padding 12->4"
   );
 
-  // 6. Compact composer outer padding (bottom 16->4, horizontal 16->8)
+  // 6. Compact composer outer padding (horizontal 16->8; bottom 16->4 in v0.12.0, dock-controlled in v0.18.2)
   const composerIndexFile = path.join(srcRoot, "composer", "index.tsx");
-  replaceExact(
+  replaceOneOf(
     composerIndexFile,
-    `    paddingHorizontal: theme.spacing[4],
+    [
+      {
+        target: `    paddingHorizontal: theme.spacing[4],
     paddingBottom: theme.spacing[4],`,
-    `    paddingHorizontal: theme.spacing[2],
+        replacement: `    paddingHorizontal: theme.spacing[2],
     paddingBottom: theme.spacing[1],`,
+      },
+      {
+        target: `    overflow: "visible",
+    paddingHorizontal: theme.spacing[4],`,
+        replacement: `    overflow: "visible",
+    paddingHorizontal: theme.spacing[2],`,
+      },
+    ],
     "Composer inputAreaContainer padding tighter"
   );
 
-  // 7. Compact composer card inner spacing (minHeight 30->22, gap 12->4, top/bottom padding 8->6)
+  // 7. Compact composer card inner spacing (minHeight 30->22, gap 12->4, vertical padding tighter)
   const composerInputFile = path.join(srcRoot, "composer", "input", "input.tsx");
   replaceExact(
     composerInputFile,
@@ -313,58 +352,127 @@ function patchCompactMobileUI() {
     "const MIN_INPUT_HEIGHT_MOBILE = 22;",
     "MIN_INPUT_HEIGHT_MOBILE 30->22"
   );
-  replaceExact(
+  replaceOneOf(
     composerInputFile,
-    `  inputWrapper: {
+    [
+      {
+        target: `  inputWrapper: {
     flexShrink: 1,
     flexDirection: "column",
     gap: theme.spacing[3],`,
-    `  inputWrapper: {
+        replacement: `  inputWrapper: {
     flexShrink: 1,
     flexDirection: "column",
     gap: theme.spacing[1],`,
+      },
+      {
+        target: `  inputWrapper: {
+    ...(Platform.OS === "ios" ? { overflow: "hidden" as const } : {}),
+    flexShrink: 1,
+    flexDirection: "column",
+    gap: theme.spacing[3],`,
+        replacement: `  inputWrapper: {
+    ...(Platform.OS === "ios" ? { overflow: "hidden" as const } : {}),
+    flexShrink: 1,
+    flexDirection: "column",
+    gap: theme.spacing[1],`,
+      },
+    ],
     "Composer input card gap 12->4"
   );
-  replaceExact(
-    composerInputFile,
-    `    paddingTop: {
-      xs: theme.spacing[2],
-      md: theme.spacing[4],
-    },
-    // The button row bleeds 6px horizontally, so match its corner inset at the bottom.
-    paddingBottom: {
-      xs: theme.spacing[2],
-      md: theme.spacing[3],
-    },`,
-    `    paddingTop: {
-      xs: theme.spacing[1.5],
-      md: theme.spacing[4],
-    },
-    // The button row bleeds 6px horizontally, so match its corner inset at the bottom.
-    paddingBottom: {
-      xs: theme.spacing[1.5],
-      md: theme.spacing[3],
-    },`,
-    "Composer input card xs vertical padding 8->6"
-  );
 
-  // 8. Trim bottom Home-Indicator dead gap in dock & match it in KeyboardTranslateView
+  const toolbarRailsFile = path.join(srcRoot, "composer", "input", "toolbar-rails.ts");
+  if (fs.existsSync(toolbarRailsFile)) {
+    replaceExact(
+      toolbarRailsFile,
+      "touch: { top: 12, horizontal: 16, bottom: 4 },",
+      "touch: { top: 6, horizontal: 12, bottom: 4 },",
+      "Composer toolbar-rails touch padding tighter (top 12->6, horizontal 16->12)"
+    );
+  } else {
+    replaceExact(
+      composerInputFile,
+      `    paddingTop: {
+      xs: theme.spacing[2],
+      md: theme.spacing[4],
+    },
+    // The button row bleeds 6px horizontally, so match its corner inset at the bottom.
+    paddingBottom: {
+      xs: theme.spacing[2],
+      md: theme.spacing[3],
+    },`,
+      `    paddingTop: {
+      xs: theme.spacing[1.5],
+      md: theme.spacing[4],
+    },
+    // The button row bleeds 6px horizontally, so match its corner inset at the bottom.
+    paddingBottom: {
+      xs: theme.spacing[1.5],
+      md: theme.spacing[3],
+    },`,
+      "Composer input card xs vertical padding 8->6"
+    );
+  }
+
+  // 8. Trim bottom Home-Indicator dead gap in dock & match it in KeyboardTranslateView (+ KeyboardShiftProvider in v0.18.2)
   // so keyboard open/close remains flush with zero overlap or gap.
   const dockNativeFile = path.join(srcRoot, "composer", "dock", "index.native.tsx");
-  replaceExact(
+  replaceOneOf(
     dockNativeFile,
-    ": [dockStyles.composer, { paddingBottom: insets.bottom }]",
-    ": [dockStyles.composer, { paddingBottom: insets.bottom > 0 ? Math.max(0, insets.bottom - 14) : 0 }]",
+    [
+      {
+        target: ": [dockStyles.composer, { paddingBottom: insets.bottom }]",
+        replacement: ": [dockStyles.composer, { paddingBottom: insets.bottom > 0 ? Math.max(0, insets.bottom - 14) : 0 }]",
+      },
+      {
+        target: `  const placement = resolveComposerBottomPlacement({
+    safeAreaBottom: insets.bottom,
+    contentSpacing: SPACING[4],
+  });`,
+        replacement: `  const placement = resolveComposerBottomPlacement({
+    safeAreaBottom: insets.bottom > 0 ? Math.max(0, insets.bottom - 14) : 0,
+    contentSpacing: SPACING[1],
+  });`,
+      },
+    ],
     "ComposerDock bottom safe-area trim -14pt"
   );
 
   const translateIosFile = path.join(srcRoot, "keyboard", "shift", "internal", "translate.ios.tsx");
   replaceExact(
     translateIosFile,
-    "Animated.add(height, Animated.multiply(progress, insets.bottom)),",
-    "Animated.add(height, Animated.multiply(progress, insets.bottom > 0 ? Math.max(0, insets.bottom - 14) : 0)),",
+    "Animated.add(height, Animated.multiply(progress, insets.bottom))",
+    "Animated.add(height, Animated.multiply(progress, insets.bottom > 0 ? Math.max(0, insets.bottom - 14) : 0))",
     "KeyboardTranslateView iOS bottomInset synced with dock (-14pt)"
   );
+
+  const shiftProviderFile = path.join(srcRoot, "keyboard", "shift", "internal", "provider.ts");
+  if (fs.existsSync(shiftProviderFile)) {
+    const providerSrc = fs.readFileSync(shiftProviderFile, "utf8");
+    if (providerSrc.includes("const bottomInset = useSharedValue(insets.bottom);")) {
+      replaceExact(
+        shiftProviderFile,
+        `  const bottomInset = useSharedValue(insets.bottom);
+  const isIos = Platform.OS === "ios";
+  const isMoving = useSharedValue(false);
+  const layoutShift = useSharedValue(0);
+  const [targetShift, setTargetShift] = useState(0);
+  useEffect(() => {
+    bottomInset.value = insets.bottom;
+  }, [bottomInset, insets.bottom]);`,
+        `  const isIos = Platform.OS === "ios";
+  const effectiveBottomInset = isIos && insets.bottom > 0 ? Math.max(0, insets.bottom - 14) : insets.bottom;
+  const bottomInset = useSharedValue(effectiveBottomInset);
+  const isMoving = useSharedValue(false);
+  const layoutShift = useSharedValue(0);
+  const [targetShift, setTargetShift] = useState(0);
+  useEffect(() => {
+    bottomInset.value = effectiveBottomInset;
+  }, [bottomInset, effectiveBottomInset]);`,
+        "KeyboardShiftProvider iOS bottomInset synced with dock (-14pt)"
+      );
+    }
+  }
 }
 
 if (stage === "pre-prebuild") {
