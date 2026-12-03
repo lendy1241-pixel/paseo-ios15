@@ -68,19 +68,8 @@ const EXPO54_APP_DEPS = {
 };
 
 const EXPO54_ROOT_OVERRIDES = {
-  "expo": "54.0.33",
+  ...EXPO54_APP_DEPS,
   "expo-modules-core": "3.0.29",
-  "expo-router": "6.0.23",
-  "expo-sharing": "14.0.8",
-  "react": "19.1.0",
-  "react-dom": "19.1.0",
-  "react-native": "0.81.5",
-  "react-native-gesture-handler": "2.28.0",
-  "react-native-reanimated": "4.3.1",
-  "react-native-unistyles": "3.2.4",
-  "react-native-worklets": "0.8.3",
-  "@legendapp/list": "3.7.1",
-  "mermaid": "11.16.0",
 };
 
 function needsExpo54HybridDowngrade() {
@@ -151,10 +140,30 @@ function patchPreInstallExpo54Hybrid() {
     }
   }
 
-  // 4. Keep package-lock.json so non-Expo deps (@codemirror/*, mermaid, unistyles, @legendapp/list, etc.)
-  // stay at their exact v0.18.2 locked versions; write a marker so CI runs `npm install` (not `npm ci`).
+  // 4. Keep package-lock.json for non-Expo deps (@codemirror/*, mermaid, unistyles, @legendapp/list, etc.)
+  // while pruning all Expo 56/57 + RN 0.86 entries so npm install cannot leave stale 57.x pods behind!
+  const lockPath = path.join(repoDir, "package-lock.json");
+  if (fs.existsSync(lockPath)) {
+    const lock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    let pruned = 0;
+    if (lock.packages && typeof lock.packages === "object") {
+      for (const pkgKey of Object.keys(lock.packages)) {
+        const entry = lock.packages[pkgKey];
+        const name = pkgKey.split("node_modules/").pop();
+        const ver = entry?.version || "";
+        const isStaleExpo56Plus = /^(expo|@expo\/)/.test(name) && /^5[6-9]\./.test(ver);
+        const isOverridden = name in EXPO54_ROOT_OVERRIDES || name === "expo-modules-jsi";
+        if (pkgKey.includes("node_modules/") && (isStaleExpo56Plus || isOverridden)) {
+          delete lock.packages[pkgKey];
+          pruned++;
+        }
+      }
+    }
+    fs.writeFileSync(lockPath, JSON.stringify(lock, null, 2) + "\n", "utf8");
+    console.log(`[hybrid] Pruned ${pruned} Expo/RN entries from package-lock.json (non-Expo deps kept locked)`);
+  }
   fs.writeFileSync(path.join(repoDir, ".paseo-hybrid-expo54"), "1\n", "utf8");
-  console.log("[hybrid] Preserved package-lock.json & wrote .paseo-hybrid-expo54 marker (use npm install)");
+  console.log("[hybrid] Wrote .paseo-hybrid-expo54 marker (use npm install)");
 
   // 5. Remove patch-package patches targeting downgraded versions (57.x / 0.86.x / 4.5.x / 2.32.x / 19.2.x / 15.15.x)
   const patchesDir = path.join(repoDir, "patches");
@@ -810,9 +819,31 @@ function patchCompactMobileUI() {
   }
 }
 
+function verifyNoStaleExpo56Plus() {
+  if (!fs.existsSync(path.join(repoDir, ".paseo-hybrid-expo54"))) return;
+  const stale = [];
+  for (const nmRoot of [path.join(repoDir, "node_modules"), path.join(appDir, "node_modules")]) {
+    if (!fs.existsSync(nmRoot)) continue;
+    for (const ent of fs.readdirSync(nmRoot, { withFileTypes: true })) {
+      if (!ent.isDirectory() || !ent.name.startsWith("expo")) continue;
+      const pj = path.join(nmRoot, ent.name, "package.json");
+      if (!fs.existsSync(pj)) continue;
+      const { version } = JSON.parse(fs.readFileSync(pj, "utf8"));
+      if (/^5[6-9]\./.test(version || "")) {
+        stale.push(`${path.relative(repoDir, pj)}=${version}`);
+      }
+    }
+  }
+  if (stale.length > 0) {
+    throw new Error(`[hybrid] Found stale Expo 56/57+ packages after npm install:\n  ${stale.join("\n  ")}`);
+  }
+  console.log("[hybrid] Verified zero stale Expo 56/57+ packages in node_modules!");
+}
+
 if (stage === "pre-install") {
   patchPreInstallExpo54Hybrid();
 } else if (stage === "pre-prebuild") {
+  verifyNoStaleExpo56Plus();
   patchAppConfig();
   patchCompactMobileUI();
   patchReactNativeMinIos();
