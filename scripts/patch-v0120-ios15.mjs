@@ -131,14 +131,13 @@ function patchPodsAndPodfile() {
   if (fs.existsSync(podfilePath)) {
     let podfile = fs.readFileSync(podfilePath, "utf8");
 
-    // Monkey-patch CocoaPods Pod::Specification#deployment_target so ANY local/remote spec > targetVersion clamps to targetVersion
+    // Monkey-patch top-level ::Pod::Specification#deployment_target so ANY local/remote spec > targetVersion clamps to targetVersion
     const specClampHeader = `# [paseo-ios15-spec-clamp]
-require 'cocoapods-core'
-module Pod
-  class Specification
-    alias_method :__orig_deployment_target, :deployment_target
+::Pod::Specification.class_eval do
+  if method_defined?(:deployment_target) && !method_defined?(:__orig_paseo_deployment_target)
+    alias_method :__orig_paseo_deployment_target, :deployment_target
     def deployment_target(platform_name)
-      val = __orig_deployment_target(platform_name)
+      val = __orig_paseo_deployment_target(platform_name)
       if platform_name.to_sym == :ios && val && Gem::Version.new(val.to_s) > Gem::Version.new('${targetVersion}')
         return '${targetVersion}'
       end
