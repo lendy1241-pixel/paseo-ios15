@@ -38,26 +38,53 @@ function patchAppConfig() {
 }
 
 function patchReactNativeMinIos() {
-  const candidates = [
-    path.join(repoDir, "node_modules", "react-native", "scripts", "react_native_pods.rb"),
-    path.join(appDir, "node_modules", "react-native", "scripts", "react_native_pods.rb"),
-  ];
-  for (const rbPath of candidates) {
-    if (!fs.existsSync(rbPath)) continue;
-    let src = fs.readFileSync(rbPath, "utf8");
-    const updated = src.replace(
-      /(def\s+min_ios_version_supported\s*\n\s*return\s+['"])([0-9.]+)(['"])/m,
-      `$1${targetVersion}$3`
-    );
-    if (updated !== src) {
-      fs.writeFileSync(rbPath, updated, "utf8");
-      console.log(`[patch] Lowered min_ios_version_supported in ${rbPath} -> ${targetVersion}`);
+  // 1. Patch all React Native CocoaPods Ruby scripts defining min_ios_version_supported (including helpers.rb!)
+  function walkRb(dir, depth = 0) {
+    if (depth > 5 || !fs.existsSync(dir)) return;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walkRb(full, depth + 1);
+      } else if (ent.name.endsWith(".rb")) {
+        const src = fs.readFileSync(full, "utf8");
+        if (!src.includes("min_ios_version_supported") && !src.includes("15.1")) continue;
+        const updated = src
+          .replace(/(def\s+(?:self\.)?min_ios_version_supported[^\n]*\n\s*(?:return\s+)?['"])([0-9.]+)(['"])/gm, `$1${targetVersion}$3`)
+          .replace(/(MIN_IOS_VERSION_SUPPORTED\s*=\s*['"])([0-9.]+)(['"])/g, `$1${targetVersion}$3`);
+        if (updated !== src) {
+          fs.writeFileSync(full, updated, "utf8");
+          console.log(`[patch] Lowered min_ios_version_supported in ${path.relative(repoDir, full)} -> ${targetVersion}`);
+        }
+      }
     }
   }
+  walkRb(path.join(repoDir, "node_modules", "react-native", "scripts"));
+  walkRb(path.join(appDir, "node_modules", "react-native", "scripts"));
 
-  // Also lower any podspecs under packages/ or node_modules/ that hardcode :ios => '15.1'
+  // 2. Patch any JS/TS codegen templates in react-native that hardcode '15.1' for generated podspecs
+  const codegenDir = path.join(repoDir, "node_modules", "@react-native", "codegen");
+  function walkJs(dir, depth = 0) {
+    if (depth > 5 || !fs.existsSync(dir)) return;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walkJs(full, depth + 1);
+      else if (ent.name.endsWith(".js") || ent.name.endsWith(".rb")) {
+        const src = fs.readFileSync(full, "utf8");
+        if (src.includes("15.1") && src.includes("ios")) {
+          const updated = src.replace(/(:ios\s*=>\s*['"])15\.1(['"])/g, `$1${targetVersion}$2`);
+          if (updated !== src) {
+            fs.writeFileSync(full, updated, "utf8");
+            console.log(`[patch] Lowered codegen template in ${path.relative(repoDir, full)} -> ${targetVersion}`);
+          }
+        }
+      }
+    }
+  }
+  walkJs(codegenDir);
+
+  // 3. Lower any podspecs under packages/ or node_modules/ (root & app-local) that hardcode :ios => '15.1+'
   function walkPodspecs(dir, depth = 0) {
-    if (depth > 4 || !fs.existsSync(dir)) return;
+    if (depth > 6 || !fs.existsSync(dir)) return;
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
@@ -67,7 +94,8 @@ function patchReactNativeMinIos() {
         let content = fs.readFileSync(full, "utf8");
         const replaced = content
           .replace(/(:ios\s*=>\s*['"])15\.[1-9](['"])/g, `$1${targetVersion}$2`)
-          .replace(/(platform\s*=\s*:ios,\s*['"])15\.[1-9](['"])/g, `$1${targetVersion}$2`);
+          .replace(/(platform\s*=\s*:ios,\s*['"])15\.[1-9](['"])/g, `$1${targetVersion}$2`)
+          .replace(/(ios\.deployment_target\s*=\s*['"])15\.[1-9](['"])/g, `$1${targetVersion}$2`);
         if (replaced !== content) {
           fs.writeFileSync(full, replaced, "utf8");
           console.log(`[patch] Lowered podspec iOS floor in ${path.relative(repoDir, full)} -> ${targetVersion}`);
@@ -77,6 +105,7 @@ function patchReactNativeMinIos() {
   }
   walkPodspecs(path.join(repoDir, "packages"));
   walkPodspecs(path.join(repoDir, "node_modules"));
+  walkPodspecs(path.join(appDir, "node_modules"));
 }
 
 function patchPodsAndPodfile() {
