@@ -10,7 +10,8 @@ param(
     [string]$JobId = '',
     [string]$ArtifactName = '',
     [string]$OutDir = 'D:\llama.cpp\paseo\dist',
-    [string]$CommitMsg = 'Update Paseo iOS 15.0 downgrade build workflow'
+    [string]$CommitMsg = 'Update Paseo iOS 15.0 downgrade build workflow',
+    [int]$Tail = 120
 )
 
 $ErrorActionPreference = 'Stop'
@@ -209,7 +210,7 @@ switch ($Action) {
         $uri = "https://api.github.com/repos/$Owner/$Repo/actions/jobs/$JobId/logs"
         $resp = Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri $uri
         $lines = ($resp.Content -split "`n")
-        $lines | Select-Object -Last 120
+        if ($Tail -gt 0) { $lines | Select-Object -Last $Tail } else { $lines }
     }
     'download-artifact' {
         New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
