@@ -144,6 +144,17 @@ jobs:
           name: Paseo-Native-iOS15-TrollStore-IPA
           path: ${{ env.IPA_PATH }}
 
+      # Plain-text (pre-Hermes) Metro bundle: on-device stack frames like `main.jsbundle:138554:78`
+      # refer to line:col in THIS file, so it lets boot errors be symbolicated without HBC decompiling.
+      - name: Upload pre-Hermes JS bundle for crash symbolication
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Paseo-JSBundle-Symbolication
+          path: paseo-src/packages/app/ios/DerivedData/Build/Products/Release-iphoneos/main.jsbundle*
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Upload IPA to temporary direct-download link (72h)
         if: ${{ inputs.upload_temp_link }}
         run: |

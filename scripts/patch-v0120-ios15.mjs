@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { createRequire } from "node:module";
 
 /**
  * Patches Paseo (v0.12.0 natively, AND v0.13.0–v0.18.2 via Expo 54 / RN 0.81.5 hybrid downgrade)
@@ -67,8 +68,31 @@ const EXPO54_APP_DEPS = {
   "mermaid": "11.16.0",
 };
 
+// v0.12.0-proven React Navigation 7 family (package-lock.json of getpaseo/paseo@v0.12.0).
+// v0.13.0+ dropped these from the lockfile (Expo Router 57 vendors its own fork), so after the
+// Expo Router 6 downgrade npm resolves the *latest* 7.x (bottom-tabs 7.22 / native-stack 7.21 /
+// elements 2.9.46) which call `createScreenFactory()` from @react-navigation/native >= 7.5 while the
+// lockfile still pins native 7.1.33 -> "TypeError: undefined is not a function" at module init
+// (R2 boot crash at stage 7:root-app). --legacy-peer-deps hides that peer conflict, so pin all six.
+const EXPO54_REACT_NAVIGATION_PINS = {
+  "@react-navigation/native": "7.1.33",
+  "@react-navigation/core": "7.16.1",
+  "@react-navigation/routers": "7.5.3",
+  "@react-navigation/elements": "2.9.10",
+  "@react-navigation/bottom-tabs": "7.15.5",
+  "@react-navigation/native-stack": "7.14.4",
+};
+
+// Freshly-resolved Expo 54 runtime transitive deps, pinned to the exact v0.12.0 lockfile versions.
+const EXPO54_RUNTIME_TRANSITIVE_PINS = {
+  "expo-font": "14.0.11",
+  "expo-server": "1.0.5",
+};
+
 const EXPO54_ROOT_OVERRIDES = {
   ...EXPO54_APP_DEPS,
+  ...EXPO54_REACT_NAVIGATION_PINS,
+  ...EXPO54_RUNTIME_TRANSITIVE_PINS,
   "expo-modules-core": "3.0.29",
 };
 
@@ -91,7 +115,7 @@ function patchPreInstallExpo54Hybrid() {
   // 1. Update packages/app/package.json
   const appPkgPath = path.join(appDir, "package.json");
   const appPkg = JSON.parse(fs.readFileSync(appPkgPath, "utf8"));
-  for (const [k, v] of Object.entries(EXPO54_APP_DEPS)) {
+  for (const [k, v] of Object.entries({ ...EXPO54_APP_DEPS, ...EXPO54_REACT_NAVIGATION_PINS })) {
     if (appPkg.dependencies && k in appPkg.dependencies) {
       appPkg.dependencies[k] = v;
     }
@@ -564,6 +588,54 @@ try {
     fs.writeFileSync(indexTsPath, safeIndexTs, "utf8");
     console.log("[hybrid] Replaced packages/app/index.ts with sequential boot + splash failsafe + diagnostic screen");
   }
+
+  // 15. RN 0.82+ "DOM Node APIs" are OFF in RN 0.81.5 (enableAccessToHostTreeInFabric=false), so native
+  // View refs have no getBoundingClientRect()/parentElement. v0.18.2 calls them on native paths:
+  //   - MessagePreview useLayoutEffect -> "undefined is not a function" on every user message render
+  //   - keyboard measureAtRest -> parentElement undefined -> null rect -> composer autocomplete never shows
+  patchHybridSourceSoft(
+    path.join(srcRoot, "components", "user-message", "index.tsx"),
+    "    applyBodyHeight(bodyRef.current!.getBoundingClientRect().height);",
+    `    // RN 0.81.5 hybrid: View refs have no DOM getBoundingClientRect() (RN 0.82+), fall back to measure().
+    const bodyNode = bodyRef.current as unknown as {
+      getBoundingClientRect?: () => { height: number };
+      measure?: (cb: (x: number, y: number, width: number, height: number) => void) => void;
+    } | null;
+    if (typeof bodyNode?.getBoundingClientRect === "function") {
+      applyBodyHeight(bodyNode.getBoundingClientRect().height);
+    } else {
+      bodyNode?.measure?.((_x, _y, _width, height) => applyBodyHeight(height));
+    }`,
+    "MessagePreview getBoundingClientRect -> measure() fallback (RN 0.81 DOM APIs off)"
+  );
+  patchHybridSourceSoft(
+    path.join(srcRoot, "keyboard", "shift", "internal", "measure.ts"),
+    `  const parent = frame.parentElement;
+  if (!parent) return Promise.resolve(null);`,
+    `  // RN 0.81.5 hybrid: no DOM parentElement on View refs (RN 0.82+); use the default window rect instead.
+  const parent = (frame as unknown as {
+    parentElement?: { getBoundingClientRect?: () => WindowRect } | null;
+  }).parentElement;
+  if (parent === undefined || (parent && typeof parent.getBoundingClientRect !== "function")) {
+    return measureInWindow(element);
+  }
+  if (!parent || !parent.getBoundingClientRect) return Promise.resolve(null);`,
+    "KeyboardTranslationScope.measureAtRest parentElement -> measureInWindow fallback (RN 0.81 DOM APIs off)"
+  );
+}
+
+function patchHybridSourceSoft(filePath, target, replacement, label) {
+  if (!fs.existsSync(filePath)) {
+    console.warn(`[hybrid] WARN skip ${label}: ${path.relative(repoDir, filePath)} not found`);
+    return;
+  }
+  const src = fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
+  if (!src.includes(target)) {
+    console.warn(`[hybrid] WARN skip ${label}: target not found in ${path.relative(repoDir, filePath)}`);
+    return;
+  }
+  fs.writeFileSync(filePath, src.replace(target, replacement), "utf8");
+  console.log(`[hybrid] Patched ${label} -> ${path.relative(repoDir, filePath)}`);
 }
 
 function patchAppConfig() {
@@ -1079,10 +1151,78 @@ function verifyNoStaleExpo56Plus() {
   console.log("[hybrid] Verified zero stale Expo 56/57+ packages in node_modules!");
 }
 
+// Resolve an installed package's package.json the way Node/Metro does (walk up node_modules dirs).
+function resolveInstalledPkg(fromDir, name) {
+  let dir = fromDir;
+  while (true) {
+    const pj = path.join(dir, "node_modules", ...name.split("/"), "package.json");
+    if (fs.existsSync(pj)) return { pkgJsonPath: pj, pkg: JSON.parse(fs.readFileSync(pj, "utf8")) };
+    if (path.resolve(dir) === path.resolve(repoDir)) return null;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+// npm install runs with --legacy-peer-deps, which silently accepts peer conflicts. Fail fast here
+// (instead of shipping an IPA that dies with "undefined is not a function" at boot) when the
+// Expo 54 runtime stack is not exactly the v0.12.0-proven set or React Navigation peers mismatch.
+function verifyHybridRuntimeDeps() {
+  if (!fs.existsSync(path.join(repoDir, ".paseo-hybrid-expo54"))) return;
+  const expected = {
+    react: EXPO54_APP_DEPS.react,
+    "react-native": EXPO54_APP_DEPS["react-native"],
+    expo: EXPO54_APP_DEPS.expo,
+    "expo-router": EXPO54_APP_DEPS["expo-router"],
+    "react-native-screens": EXPO54_APP_DEPS["react-native-screens"],
+    ...EXPO54_REACT_NAVIGATION_PINS,
+  };
+  const problems = [];
+  const resolved = {};
+  for (const [name, want] of Object.entries(expected)) {
+    const hit = resolveInstalledPkg(appDir, name);
+    const got = hit?.pkg.version ?? "(missing)";
+    resolved[name] = got;
+    if (got !== want) problems.push(`${name}: expected ${want}, resolved ${got} from packages/app`);
+  }
+
+  let semver = null;
+  try {
+    semver = createRequire(path.join(repoDir, "package.json"))("semver");
+  } catch {
+    console.warn("[hybrid] semver not resolvable; skipping React Navigation peer range check");
+  }
+  if (semver) {
+    for (const name of Object.keys(EXPO54_REACT_NAVIGATION_PINS)) {
+      const hit = resolveInstalledPkg(appDir, name);
+      if (!hit) continue;
+      const pkgDir = path.dirname(hit.pkgJsonPath);
+      for (const [peer, range] of Object.entries(hit.pkg.peerDependencies || {})) {
+        if (!peer.startsWith("@react-navigation/")) continue;
+        const peerHit = resolveInstalledPkg(pkgDir, peer);
+        if (!peerHit) {
+          problems.push(`${name}@${hit.pkg.version} peer ${peer}@${range} is not installed`);
+        } else if (!semver.satisfies(peerHit.pkg.version, range, { includePrerelease: true })) {
+          problems.push(`${name}@${hit.pkg.version} needs peer ${peer}@${range} but got ${peerHit.pkg.version}`);
+        }
+      }
+    }
+  }
+
+  if (problems.length > 0) {
+    throw new Error(`[hybrid] Expo 54 runtime dependency verification failed:\n  ${problems.join("\n  ")}`);
+  }
+  console.log(
+    "[hybrid] Verified Expo 54 runtime stack: " +
+      Object.entries(resolved).map(([k, v]) => `${k}@${v}`).join(", ")
+  );
+}
+
 if (stage === "pre-install") {
   patchPreInstallExpo54Hybrid();
 } else if (stage === "pre-prebuild") {
   verifyNoStaleExpo56Plus();
+  verifyHybridRuntimeDeps();
   patchAppConfig();
   patchCompactMobileUI();
   patchReactNativeMinIos();
