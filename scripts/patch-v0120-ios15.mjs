@@ -749,10 +749,49 @@ export const useEffectEvent: <T extends AnyFunction>(callback: T) => T =
   // only advice is "remove the host and add it again" -- there is no way to type the password for
   // a saved host. Add an in-app password sheet (AdaptiveModalSheet, same look as the pairing-link
   // password field; R3 used the native Alert.prompt, which looked out of place) that opens on auth
-  // failure and shows wrong-password errors inline, plus
+  // failure and shows wrong-password errors inline. Since R5 it cannot be dismissed (backdrop
+  // pressBehavior "none", no swipe/close/cancel): a dismissed prompt left the agent screen stuck on
+  // "正在重新连接". It closes once the host is online. Plus
   // "输入主机密码" buttons on the agent-unavailable screen and the host settings page. The password
   // goes through the existing HostRuntimeStore.setHostPassword(), which re-probes immediately.
   patchHostPasswordPrompt(srcRoot);
+
+  // 19. Compact "details" sheets (context-window ring, etc.) open over a focused composer and the
+  // keyboard stays up, covering the sheet. AdaptiveModalSheet already calls Keyboard.dismiss() when
+  // it opens; give DetailsSheet the same behaviour.
+  patchDetailsSheetKeyboard(srcRoot);
+}
+
+function patchDetailsSheetKeyboard(srcRoot) {
+  const filePath = path.join(srcRoot, "components", "details-sheet.tsx");
+  if (!fs.existsSync(filePath)) {
+    console.warn("[hybrid] WARN skip DetailsSheet keyboard dismiss: components/details-sheet.tsx not found");
+    return;
+  }
+  let src = fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
+  if (src.includes("hybrid: dismiss the keyboard")) return;
+  const edits = [
+    ['import { useMemo, type ReactNode } from "react";', 'import { useEffect, useMemo, type ReactNode } from "react";'],
+    ['import { View, useWindowDimensions } from "react-native";', 'import { Keyboard, Platform, View, useWindowDimensions } from "react-native";'],
+    [
+      "  const insets = useSafeAreaInsets();\n",
+      `  const insets = useSafeAreaInsets();
+  // iOS 15 hybrid: dismiss the keyboard when the sheet opens, as AdaptiveModalSheet does, so the
+  // composer's keyboard doesn't stay up over the sheet.
+  useEffect(() => {
+    if (open && Platform.OS !== "web") Keyboard.dismiss();
+  }, [open]);
+`,
+    ],
+  ];
+  const missing = edits.filter(([target]) => !src.includes(target));
+  if (missing.length > 0) {
+    console.warn(`[hybrid] WARN skip DetailsSheet keyboard dismiss: ${missing.length} target(s) not found`);
+    return;
+  }
+  for (const [target, replacement] of edits) src = src.replace(target, replacement);
+  fs.writeFileSync(filePath, src, "utf8");
+  console.log("[hybrid] Patched DetailsSheet keyboard dismiss on open (3 edit(s)) -> components/details-sheet.tsx");
 }
 
 function patchHostPasswordPrompt(srcRoot) {

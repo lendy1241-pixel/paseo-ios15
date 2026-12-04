@@ -1,9 +1,17 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
-import { StyleSheet } from "react-native-unistyles";
 import {
-  AdaptiveModalSheet,
+  BottomSheetBackdrop,
+  BottomSheetModal,
+  BottomSheetView,
+  type BottomSheetBackdropProps,
+} from "@gorhom/bottom-sheet";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { StyleSheet, useUnistyles } from "react-native-unistyles";
+import {
   AdaptiveTextInput,
+  SheetHeaderView,
+  SHEET_HORIZONTAL_PADDING_SCALE,
   type SheetHeader,
 } from "@/components/adaptive-modal-sheet";
 import { Button } from "@/components/ui/button";
@@ -11,8 +19,10 @@ import { i18n } from "@/i18n/i18next";
 import { getHostRuntimeStore, useHosts } from "@/runtime/host-runtime";
 
 // iOS 15 hybrid build: enter the daemon password for an already-paired host, in the app's own
-// sheet (same look as the pairing-link password field). Copied into packages/app/src/hosts by
-// scripts/patch-v0120-ios15.mjs step 18.
+// sheet style (same input/button as the pairing-link password field). The sheet cannot be
+// dismissed (no backdrop tap, no swipe, no close button): a dismissed prompt left the agent screen
+// stuck on "正在重新连接". It closes once the host is online again. Copied into
+// packages/app/src/hosts by scripts/patch-v0120-ios15.mjs step 18.
 
 export type HostAuthFailure = "password_required" | "incorrect_password";
 
@@ -28,8 +38,8 @@ interface PromptState {
   visible: boolean;
 }
 
+/** Host unreachable for another reason: the password is saved and the runtime keeps retrying. */
 const CONNECT_TIMEOUT_MS = 20_000;
-const FLEX_ONE_STYLE = { flex: 1 } as const;
 
 const lastPromptedReason = new Map<string, HostAuthFailure | null>();
 const promptListeners = new Set<() => void>();
@@ -135,6 +145,11 @@ function useHostIsOnline(serverId: string): boolean {
 }
 
 const styles = StyleSheet.create((theme) => ({
+  body: {
+    paddingHorizontal: theme.spacing[SHEET_HORIZONTAL_PADDING_SCALE],
+    paddingTop: theme.spacing[2],
+    gap: theme.spacing[4],
+  },
   helper: {
     color: theme.colors.foregroundMuted,
     fontSize: theme.fontSize.base,
@@ -160,12 +175,22 @@ const styles = StyleSheet.create((theme) => ({
     color: theme.colors.destructive,
     fontSize: theme.fontSize.base,
   },
-  actions: {
-    flexDirection: "row",
-    gap: theme.spacing[3],
-    marginTop: theme.spacing[2],
-  },
 }));
+
+const NOOP = () => {};
+
+function renderBlockingBackdrop(props: BottomSheetBackdropProps) {
+  // Dims the app and swallows taps: the prompt can't be dismissed by tapping outside it.
+  return (
+    <BottomSheetBackdrop
+      {...props}
+      opacity={0.45}
+      appearsOnIndex={0}
+      disappearsOnIndex={-1}
+      pressBehavior="none"
+    />
+  );
+}
 
 function HostPasswordSheetContent({
   request,
@@ -175,13 +200,27 @@ function HostPasswordSheetContent({
   visible: boolean;
 }) {
   const { serverId, hostLabel } = request;
+  const { theme } = useUnistyles();
+  const insets = useSafeAreaInsets();
+  const sheetRef = useRef<BottomSheetModal>(null);
   const [password, setPassword] = useState("");
   const [phase, setPhase] = useState<"idle" | "saving" | "waiting">("idle");
-  const [errorMessage, setErrorMessage] = useState(
-    request.reason === "incorrect_password" ? hostAuthMessage("incorrect_password") : "",
-  );
+  const [errorMessage, setErrorMessage] = useState("");
   const authFailure = useHostAuthFailure(serverId);
   const isOnline = useHostIsOnline(serverId);
+
+  useEffect(() => {
+    if (visible) sheetRef.current?.present();
+    else sheetRef.current?.dismiss();
+  }, [visible]);
+
+  // Something else took the sheet off the modal stack while it is still needed: put it back.
+  const handleDismiss = useCallback(() => {
+    const state = getPromptState();
+    if (state.visible && state.request?.id === request.id) {
+      setTimeout(() => sheetRef.current?.present(), 300);
+    }
+  }, [request.id]);
 
   // After the new password is saved, wait for the runtime's verdict.
   useEffect(() => {
@@ -202,10 +241,14 @@ function HostPasswordSheetContent({
 
   useEffect(() => {
     if (phase !== "waiting") return;
-    // Host unreachable for another reason: the password is saved, the runtime keeps retrying.
     const timer = setTimeout(closePrompt, CONNECT_TIMEOUT_MS);
     return () => clearTimeout(timer);
   }, [phase]);
+
+  // Connected some other way (e.g. the password was fixed on the desktop): nothing left to ask.
+  useEffect(() => {
+    if (visible && isOnline && !authFailure) closePrompt();
+  }, [authFailure, isOnline, visible]);
 
   const handleSubmit = useCallback(async () => {
     if (phase !== "idle") return;
@@ -232,60 +275,72 @@ function HostPasswordSheetContent({
     () => ({ title: hostAuthTitle(request.reason, hostLabel) }),
     [hostLabel, request.reason],
   );
+  const backgroundStyle = useMemo(
+    () => ({
+      backgroundColor: theme.colors.surface0,
+      borderTopLeftRadius: theme.borderRadius["2xl"],
+      borderTopRightRadius: theme.borderRadius["2xl"],
+    }),
+    [theme],
+  );
+  const bodyStyle = useMemo(
+    () => [styles.body, { paddingBottom: insets.bottom + theme.spacing[4] }],
+    [insets.bottom, theme],
+  );
   const busy = phase !== "idle";
 
   return (
-    <AdaptiveModalSheet
-      header={header}
-      visible={visible}
-      onClose={closePrompt}
-      testID="host-password-sheet"
+    <BottomSheetModal
+      ref={sheetRef}
+      enableDynamicSizing
+      enablePanDownToClose={false}
+      enableHandlePanningGesture={false}
+      enableContentPanningGesture={false}
+      handleComponent={null}
+      backdropComponent={renderBlockingBackdrop}
+      backgroundStyle={backgroundStyle}
+      keyboardBehavior="interactive"
+      keyboardBlurBehavior="restore"
+      stackBehavior="push"
+      onDismiss={handleDismiss}
     >
-      <Text style={styles.helper}>{hostAuthMessage("password_required")}</Text>
+      <BottomSheetView testID="host-password-sheet">
+        <SheetHeaderView header={header} onClose={NOOP} showCloseButton={false} />
+        <View style={bodyStyle}>
+          <Text style={styles.helper}>{hostAuthMessage(request.reason)}</Text>
 
-      <View style={styles.field}>
-        <Text style={styles.label}>{zh("主机密码", "Host password")}</Text>
-        <AdaptiveTextInput
-          testID="host-password-input"
-          accessibilityLabel={zh("主机密码", "Host password")}
-          placeholder={zh("主机密码", "Host password")}
-          onChangeText={setPassword}
-          onSubmitEditing={handleSubmitPress}
-          returnKeyType="go"
-          autoFocus
-          autoCapitalize="none"
-          autoCorrect={false}
-          secureTextEntry
-          editable={!busy}
-          style={styles.input}
-        />
-        {errorMessage ? <Text style={styles.error}>{errorMessage}</Text> : null}
-      </View>
+          <View style={styles.field}>
+            <Text style={styles.label}>{zh("主机密码", "Host password")}</Text>
+            <AdaptiveTextInput
+              testID="host-password-input"
+              accessibilityLabel={zh("主机密码", "Host password")}
+              placeholder={zh("主机密码", "Host password")}
+              onChangeText={setPassword}
+              onSubmitEditing={handleSubmitPress}
+              returnKeyType="go"
+              autoFocus
+              autoCapitalize="none"
+              autoCorrect={false}
+              secureTextEntry
+              editable={!busy}
+              style={styles.input}
+            />
+            {errorMessage ? <Text style={styles.error}>{errorMessage}</Text> : null}
+          </View>
 
-      <View style={styles.actions}>
-        <Button
-          style={FLEX_ONE_STYLE}
-          variant="secondary"
-          onPress={closePrompt}
-          testID="host-password-cancel"
-          accessibilityRole="button"
-          accessibilityLabel={zh("取消", "Cancel")}
-        >
-          {zh("取消", "Cancel")}
-        </Button>
-        <Button
-          style={FLEX_ONE_STYLE}
-          variant="default"
-          onPress={handleSubmitPress}
-          disabled={busy}
-          testID="host-password-submit"
-          accessibilityRole="button"
-          accessibilityLabel={zh("连接", "Connect")}
-        >
-          {busy ? zh("连接中…", "Connecting…") : zh("连接", "Connect")}
-        </Button>
-      </View>
-    </AdaptiveModalSheet>
+          <Button
+            variant="default"
+            onPress={handleSubmitPress}
+            disabled={busy}
+            testID="host-password-submit"
+            accessibilityRole="button"
+            accessibilityLabel={zh("连接", "Connect")}
+          >
+            {busy ? zh("连接中…", "Connecting…") : zh("连接", "Connect")}
+          </Button>
+        </View>
+      </BottomSheetView>
+    </BottomSheetModal>
   );
 }
 
