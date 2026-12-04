@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('whoami', 'repos', 'ensure-repo', 'push-files', 'dispatch', 'runs', 'jobs', 'job-log', 'download-artifact')]
+    [ValidateSet('whoami', 'repos', 'ensure-repo', 'push-files', 'dispatch', 'runs', 'jobs', 'job-log', 'annotations', 'clone', 'set-visibility', 'download-artifact')]
     [string]$Action,
     [string]$Repo = 'paseo-ios15',
     [string]$Workflow = 'build-native-ios15-ipa.yml',
@@ -11,7 +11,9 @@ param(
     [string]$ArtifactName = '',
     [string]$OutDir = 'D:\llama.cpp\paseo\dist',
     [string]$CommitMsg = 'Update Paseo iOS 15.0 downgrade build workflow',
-    [int]$Tail = 120
+    [int]$Tail = 120,
+    [ValidateSet('public', 'private')]
+    [string]$Visibility = 'private'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -213,6 +215,25 @@ switch ($Action) {
         $resp = Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri $uri
         $lines = ($resp.Content -split "`n")
         if ($Tail -gt 0) { $lines | Select-Object -Last $Tail } else { $lines }
+    }
+    'clone' {
+        # Full clone (all history) for audits; token passed as a header, never stored in the remote URL.
+        $basic = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$token"))
+        git -c credential.helper= -c "http.extraHeader=Authorization: Basic $basic" clone --quiet "https://github.com/$Owner/$Repo.git" $OutDir
+        if ($LASTEXITCODE -ne 0) { throw "git clone failed ($LASTEXITCODE)" }
+        Write-Output "CLONED_TO: $OutDir"
+    }
+    'set-visibility' {
+        $r = Invoke-GhApi PATCH "/repos/$Owner/$Repo" @{ private = ($Visibility -eq 'private') }
+        Write-Output "VISIBILITY: $($r.full_name) private=$($r.private) url=$($r.html_url)"
+    }
+    'annotations' {
+        # Why a job failed without a log (e.g. runner/billing/quota problems): check-run annotations.
+        $notes = Invoke-GhApi GET "/repos/$Owner/$Repo/check-runs/$JobId/annotations"
+        foreach ($n in $notes) {
+            Write-Output ("[{0}] {1}: {2}" -f $n.annotation_level, $n.title, $n.message)
+        }
+        if (-not $notes) { Write-Output "NO_ANNOTATIONS" }
     }
     'download-artifact' {
         New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
