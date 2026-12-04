@@ -464,7 +464,8 @@ export function LaunchScreen(): null {
   // Static ES imports in index.ts are hoisted by Babel above try/catch and hide boot exceptions behind SplashScreen.storyboard.
   const indexTsPath = path.join(appDir, "index.ts");
   if (fs.existsSync(indexTsPath)) {
-    const safeIndexTs = `/* Paseo v0.18.2 x Expo 54 iOS 15.0 safe bootstrap + early diagnostic shield */
+    const appVersionLabel = `v${JSON.parse(fs.readFileSync(path.join(appDir, "package.json"), "utf8")).version || "?"}`;
+    const safeIndexTs = `/* Paseo ${appVersionLabel} x Expo 54 iOS 15.0 safe bootstrap + early diagnostic shield */
 const g = globalThis;
 const bootStages = [];
 let bootMounted = false;
@@ -510,7 +511,7 @@ function showBootDiagnosticScreen(stage, err) {
             React.createElement(
               RN.Text,
               { style: { color: "#ff5555", fontSize: 18, fontWeight: "700", marginBottom: 8 } },
-              "Paseo v0.18.2 iOS15 Boot Error"
+              "Paseo ${appVersionLabel} iOS15 Boot Error"
             ),
             React.createElement(
               RN.Text,
@@ -633,6 +634,68 @@ try {
   if (!parent || !parent.getBoundingClientRect) return Promise.resolve(null);`,
     "KeyboardTranslationScope.measureAtRest parentElement -> measureInWindow fallback (RN 0.81 DOM APIs off)"
   );
+
+  // 16. React 19.2-only `useEffectEvent` (v0.19.0+ composer/input/input.tsx) is undefined on React 19.1.0
+  // -> "undefined is not a function" the first time the composer renders. Route every
+  // `import { useEffectEvent } from "react"` to a ref-based shim (uses React's own if present).
+  const shimPath = path.join(srcRoot, "polyfills", "use-effect-event.ts");
+  const shimSource = `import * as React from "react";
+
+/** React 19.2 \`useEffectEvent\` shim for the iOS 15 Expo 54 / React 19.1.0 hybrid build. */
+type AnyFunction = (...args: any[]) => any;
+
+function useEffectEventShim<T extends AnyFunction>(callback: T): T {
+  const latest = React.useRef(callback);
+  React.useInsertionEffect(() => {
+    latest.current = callback;
+  });
+  return React.useCallback(((...args: Parameters<T>) => latest.current(...args)) as T, []);
+}
+
+const nativeUseEffectEvent = (React as unknown as { useEffectEvent?: <T extends AnyFunction>(callback: T) => T })
+  .useEffectEvent;
+
+export const useEffectEvent: <T extends AnyFunction>(callback: T) => T =
+  typeof nativeUseEffectEvent === "function" ? nativeUseEffectEvent : useEffectEventShim;
+`;
+  let shimmedFiles = 0;
+  function walkForUseEffectEvent(dir) {
+    if (!fs.existsSync(dir)) return;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (ent.name === "node_modules") continue;
+        walkForUseEffectEvent(full);
+        continue;
+      }
+      if (!/\.(ts|tsx)$/.test(ent.name) || full === shimPath) continue;
+      const src = fs.readFileSync(full, "utf8");
+      if (!src.includes("useEffectEvent")) continue;
+      let changed = false;
+      const next = src.replace(/import\s*\{([^}]*)\}\s*from\s*(["'])react\2;?/g, (whole, names) => {
+        const parts = names.split(",").map((s) => s.trim()).filter(Boolean);
+        if (!parts.includes("useEffectEvent")) return whole;
+        changed = true;
+        const rest = parts.filter((p) => p !== "useEffectEvent");
+        const restImport = rest.length > 0 ? `import { ${rest.join(", ")} } from "react";\n` : "";
+        return `${restImport}import { useEffectEvent } from "@/polyfills/use-effect-event";`;
+      });
+      if (changed) {
+        fs.writeFileSync(full, next, "utf8");
+        shimmedFiles++;
+        console.log(`[hybrid] Routed useEffectEvent -> @/polyfills/use-effect-event in ${path.relative(repoDir, full)}`);
+      } else if (/\buseEffectEvent\b/.test(src) && /from\s*["']react["']/.test(src) && !src.includes("@/polyfills/use-effect-event")) {
+        console.warn(`[hybrid] WARN useEffectEvent referenced but import not rewritten: ${path.relative(repoDir, full)}`);
+      }
+    }
+  }
+  walkForUseEffectEvent(srcRoot);
+  walkForUseEffectEvent(path.join(appDir, "modules"));
+  if (shimmedFiles > 0) {
+    fs.mkdirSync(path.dirname(shimPath), { recursive: true });
+    fs.writeFileSync(shimPath, shimSource, "utf8");
+    console.log(`[hybrid] Wrote React 19.2 useEffectEvent shim -> ${path.relative(repoDir, shimPath)} (${shimmedFiles} file(s))`);
+  }
 }
 
 function patchHybridSourceSoft(filePath, target, replacement, label) {
@@ -666,6 +729,9 @@ function patchAppConfig() {
   // Strip Expo 57-only config keys when running on Expo 54
   src = src.replace(/\s*ios:\s*\{\s*enableSceneSupport:\s*true\s*\},\n?/g, "\n");
   src = src.replace(/\s*autolinkingModuleResolution:\s*true,\n?/g, "\n");
+  // v0.19.0+: `ios.icon` points at an Icon Composer `.icon` bundle (Liquid Glass, needs Xcode 26 actool).
+  // CI builds with Xcode 16.4, so drop it and let iOS fall back to the top-level PNG `icon`.
+  src = src.replace(/\r?\n[ \t]*icon:\s*["'][^"'\r\n]+\.icon["'],[ \t]*(?=\r?\n)/g, "");
 
   fs.writeFileSync(configPath, src, "utf8");
   console.log(`[patch] Updated ${configPath} (ATS enabled; Expo 57-only flags stripped; deployment target will be lowered post-prebuild)`);
