@@ -747,169 +747,13 @@ export const useEffectEvent: <T extends AnyFunction>(callback: T) => T =
   // `daemon.auth.password`, the relay hello is rejected (`hello.rejected: password_required`,
   // close 4401). Upstream stops retrying but the agent screen keeps saying "正在重新连接" and the
   // only advice is "remove the host and add it again" -- there is no way to type the password for
-  // a saved host. Add a native iOS secure prompt that pops up on auth failure, plus
+  // a saved host. Add an in-app password sheet (AdaptiveModalSheet, same look as the pairing-link
+  // password field; R3 used the native Alert.prompt, which looked out of place) that opens on auth
+  // failure and shows wrong-password errors inline, plus
   // "输入主机密码" buttons on the agent-unavailable screen and the host settings page. The password
   // goes through the existing HostRuntimeStore.setHostPassword(), which re-probes immediately.
   patchHostPasswordPrompt(srcRoot);
 }
-
-const HYBRID_HOST_PASSWORD_PROMPT_SOURCE = `import { useEffect, useSyncExternalStore } from "react";
-import { Alert, Platform } from "react-native";
-import { Button } from "@/components/ui/button";
-import { i18n } from "@/i18n/i18next";
-import { getHostRuntimeStore, useHosts } from "@/runtime/host-runtime";
-
-// iOS 15 hybrid build: enter the daemon password for an already-paired host.
-// See scripts/patch-v0120-ios15.mjs step 18.
-
-export type HostAuthFailure = "password_required" | "incorrect_password";
-
-const lastPromptedReason = new Map<string, HostAuthFailure | null>();
-let promptOpen = false;
-
-function isChinese(): boolean {
-  return (i18n.language ?? "").toLowerCase().startsWith("zh");
-}
-
-export function hostAuthTitle(reason: HostAuthFailure, hostLabel: string): string {
-  if (isChinese()) {
-    return reason === "incorrect_password" ? \`\${hostLabel} 密码错误\` : \`\${hostLabel} 需要密码\`;
-  }
-  return reason === "incorrect_password"
-    ? \`Incorrect password for \${hostLabel}\`
-    : \`\${hostLabel} requires a password\`;
-}
-
-export function hostAuthMessage(reason: HostAuthFailure): string {
-  if (isChinese()) {
-    return reason === "incorrect_password"
-      ? "电脑端拒绝了已保存的密码，请重新输入守护进程密码。"
-      : "电脑端已开启远程连接密码，请输入守护进程密码后连接。";
-  }
-  return reason === "incorrect_password"
-    ? "The host rejected the saved password. Enter the daemon password again."
-    : "This host requires its daemon password to connect.";
-}
-
-function hostPasswordButtonLabel(): string {
-  return isChinese() ? "输入主机密码" : "Enter host password";
-}
-
-async function submitHostPassword(serverId: string, password: string): Promise<void> {
-  const store = getHostRuntimeStore();
-  const current = store.getHosts().find((host) => host.serverId === serverId);
-  lastPromptedReason.delete(serverId);
-  if (current?.password === password) {
-    // Same value again: clear it first so the runtime sees a change and re-probes.
-    await store.setHostPassword(serverId, "");
-  }
-  await store.setHostPassword(serverId, password);
-}
-
-export function promptHostPassword(
-  serverId: string,
-  hostLabel: string,
-  reason: HostAuthFailure,
-): void {
-  if (promptOpen) return;
-  const title = hostAuthTitle(reason, hostLabel);
-  const message = hostAuthMessage(reason);
-  if (Platform.OS !== "ios" || typeof Alert.prompt !== "function") {
-    Alert.alert(title, message);
-    return;
-  }
-  promptOpen = true;
-  Alert.prompt(
-    title,
-    message,
-    [
-      {
-        text: isChinese() ? "取消" : "Cancel",
-        style: "cancel",
-        onPress: () => {
-          promptOpen = false;
-        },
-      },
-      {
-        text: isChinese() ? "连接" : "Connect",
-        onPress: (value?: string) => {
-          promptOpen = false;
-          const password = value ?? "";
-          if (!password) return;
-          void submitHostPassword(serverId, password).catch((error: unknown) => {
-            Alert.alert(title, error instanceof Error ? error.message : String(error));
-          });
-        },
-      },
-    ],
-    "secure-text",
-  );
-}
-
-export function useHostAuthFailure(serverId: string | null | undefined): HostAuthFailure | null {
-  const store = getHostRuntimeStore();
-  const key = serverId ?? "";
-  return useSyncExternalStore(
-    (onStoreChange) => store.subscribe(key, onStoreChange),
-    () => (key ? (store.getSnapshot(key)?.authFailureReason ?? null) : null),
-    () => (key ? (store.getSnapshot(key)?.authFailureReason ?? null) : null),
-  );
-}
-
-/** Pops the password prompt once per auth failure of any saved host. Mounted in AppShell. */
-export function HostPasswordPromptWatcher(): null {
-  const hosts = useHosts();
-  useEffect(() => {
-    const store = getHostRuntimeStore();
-    const unsubscribes = hosts.map((host) => {
-      const check = () => {
-        const reason = store.getSnapshot(host.serverId)?.authFailureReason ?? null;
-        if (!reason) {
-          lastPromptedReason.set(host.serverId, null);
-          return;
-        }
-        if (promptOpen || lastPromptedReason.get(host.serverId) === reason) return;
-        lastPromptedReason.set(host.serverId, reason);
-        setTimeout(() => promptHostPassword(host.serverId, host.label || host.serverId, reason), 0);
-      };
-      check();
-      return store.subscribe(host.serverId, check);
-    });
-    return () => {
-      for (const unsubscribe of unsubscribes) unsubscribe();
-    };
-  }, [hosts]);
-  return null;
-}
-
-export function HostPasswordButton({
-  serverId,
-  serverLabel,
-}: {
-  serverId: string;
-  serverLabel?: string;
-}) {
-  const reason = useHostAuthFailure(serverId);
-  if (!reason) return null;
-  const label =
-    serverLabel ??
-    getHostRuntimeStore()
-      .getHosts()
-      .find((host) => host.serverId === serverId)?.label ??
-    serverId;
-  return (
-    <Button
-      variant="default"
-      onPress={() => promptHostPassword(serverId, label, reason)}
-      testID="host-password-button"
-      accessibilityRole="button"
-      accessibilityLabel={hostPasswordButtonLabel()}
-    >
-      {hostPasswordButtonLabel()}
-    </Button>
-  );
-}
-`;
 
 function patchHostPasswordPrompt(srcRoot) {
   const runtimePath = path.join(srcRoot, "runtime", "host-runtime.ts");
@@ -920,7 +764,8 @@ function patchHostPasswordPrompt(srcRoot) {
   }
   const promptPath = path.join(srcRoot, "hosts", "host-password-prompt.tsx");
   fs.mkdirSync(path.dirname(promptPath), { recursive: true });
-  fs.writeFileSync(promptPath, HYBRID_HOST_PASSWORD_PROMPT_SOURCE, "utf8");
+  // In-app sheet (same look as the pairing-link password field), kept as a real .tsx file.
+  fs.copyFileSync(path.join(HYBRID_PATCHES_DIR, "host-password-prompt.tsx"), promptPath);
   console.log(`[hybrid] Wrote host password prompt -> ${path.relative(repoDir, promptPath)}`);
 
   // All edits of one file apply together or not at all (a half-patched file could reference
