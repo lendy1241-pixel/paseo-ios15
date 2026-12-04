@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const HYBRID_PATCHES_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "hybrid-patches");
 
 /**
  * Patches Paseo (v0.12.0 natively, AND v0.13.0–v0.18.2 via Expo 54 / RN 0.81.5 hybrid downgrade)
@@ -218,6 +221,18 @@ function patchPreInstallExpo54Hybrid() {
       }
     }
 
+    // Re-target upstream's responder touch-count fix (react-native+0.86.3.patch, Renderer hunks only)
+    // to RN 0.81.5: without it, a Modal dismiss / RNGH takeover / synthetic cancel while touching can
+    // leave trackedTouchCount > 0 and stale active touches, so later taps and scroll responders misfire.
+    // Regenerated against the exact 0.81.5 files and verified with patch-package 8.0.1.
+    const rnPatchSrc = path.join(HYBRID_PATCHES_DIR, "react-native+0.81.5.patch");
+    if (fs.existsSync(rnPatchSrc)) {
+      fs.copyFileSync(rnPatchSrc, path.join(patchesDir, "react-native+0.81.5.patch"));
+      console.log("[hybrid] Added patches/react-native+0.81.5.patch (responder touch-count reconcile)");
+    } else {
+      console.warn(`[hybrid] WARN missing ${rnPatchSrc}; responder touch-count fix not applied`);
+    }
+
     // Strip the RN 0.86-targeted ShadowTreeManager.cpp synchronous-commit hunk from
     // react-native-unistyles+3.2.4.patch so RN 0.81.5 keeps the proven v0.12.0 Unistyles C++ path.
     const unistylesPatchPath = path.join(patchesDir, "react-native-unistyles+3.2.4.patch");
@@ -403,11 +418,18 @@ module.exports.configurePasteInputPodfile = configurePasteInputPodfile;
     console.log(`[hybrid] Rewrote "expo-router/react-navigation" -> "@react-navigation/native" in ${rewrittenCount} file(s)`);
   }
 
-  // 11. Disable PaseoScrollViewComponentView +load override on RN 0.81.5 hybrid.
-  // PaseoScrollViewComponentView targets RN 0.86/0.88 Fabric ScrollView internals and
-  // registers via +load; disabling it keeps RN 0.81.5's proven RCTScrollViewComponentView.
+  // 11. PaseoScrollViewComponentView (+load replaces RN's ScrollView class) is KEPT ENABLED since
+  // v0.19.1 R2. Verified against RN 0.81.5 sources: RCTScrollViewComponentView implements
+  // mountingTransactionWillMount/DidMount, exposes containerView / _props / nativeId, and
+  // RCTComponentViewFactory.registerComponentViewClass is identical. Without it, the chat
+  // timeline's maintainVisibleContentPosition shrink-at-end bug (RN #58578) double-applies every
+  // row shrink while the end pin follows, so opening a conversation can land far above the end.
+  // (R2 of v0.18.2 disabled it only as a precaution; the splash hang was launch-surface.ts.)
+  // Set PASEO_DISABLE_PASEO_SCROLL=1 to restore the old behaviour.
   const paseoScrollMm = path.join(appDir, "modules", "paseo-scroll", "ios", "PaseoScrollViewComponentView.mm");
-  if (fs.existsSync(paseoScrollMm)) {
+  if (process.env.PASEO_DISABLE_PASEO_SCROLL !== "1" && fs.existsSync(paseoScrollMm)) {
+    console.log("[hybrid] Keeping PaseoScrollViewComponentView enabled (MVCP shrink-at-end / removed-anchor fixes)");
+  } else if (fs.existsSync(paseoScrollMm)) {
     const src = fs.readFileSync(paseoScrollMm, "utf8");
     const target = "[[RCTComponentViewFactory currentComponentViewFactory] registerComponentViewClass:self];";
     if (src.includes(target)) {
@@ -696,7 +718,154 @@ export const useEffectEvent: <T extends AnyFunction>(callback: T) => T =
     fs.writeFileSync(shimPath, shimSource, "utf8");
     console.log(`[hybrid] Wrote React 19.2 useEffectEvent shim -> ${path.relative(repoDir, shimPath)} (${shimmedFiles} file(s))`);
   }
+
+  // 17. iOS KeyboardTranslateView (v0.18.2+) drives translateY with the RN Animated *native driver*
+  // and also commits a "resting" transform from React state (RestingFrame). That relies on RN 0.86
+  // Fabric re-syncing native-animated props after a commit. On RN 0.81.5 the two fight:
+  //   - RCTViewComponentView re-applies the committed transform on every resize, but skips later
+  //     transform prop changes once Animated "manages" the key -> after sending (composer shrinks
+  //     while the keyboard hides) the composer stays floating at keyboard height;
+  //   - measureInWindow includes the committed lift, and the portal'd popover is lifted again by its
+  //     own KeyboardTranslateView -> "/" and "@" autocomplete jumps to the top of the screen with a
+  //     tiny maxHeight (lift counted twice).
+  // Replace it with the Reanimated driver the Android build already uses (shared `shift` value, which
+  // the provider reconciles to 0 on a hidden keyboard end; Reanimated re-applies its transform on
+  // every React commit), and measure "at rest" from a zero-size stationary probe in the parent
+  // instead of RN 0.82+ parentElement/getBoundingClientRect.
+  const translateIosPath = path.join(srcRoot, "keyboard", "shift", "internal", "translate.ios.tsx");
+  if (fs.existsSync(translateIosPath)) {
+    const translateIosSrc = fs.readFileSync(translateIosPath, "utf8");
+    if (translateIosSrc.includes("RestingFrame") && translateIosSrc.includes("useKeyboardTranslationScope")) {
+      fs.writeFileSync(translateIosPath, HYBRID_TRANSLATE_IOS_SOURCE, "utf8");
+      console.log("[hybrid] Replaced keyboard/shift/internal/translate.ios.tsx with Reanimated driver + stationary probe measureAtRest (RN 0.81)");
+    } else {
+      console.warn("[hybrid] WARN translate.ios.tsx has no RestingFrame/useKeyboardTranslationScope; left unchanged");
+    }
+  }
 }
+
+const HYBRID_TRANSLATE_IOS_SOURCE = `import { Fragment, useMemo, useRef, type ReactNode } from "react";
+import { View, type ViewProps, type ViewStyle } from "react-native";
+import Animated, { useAnimatedStyle } from "react-native-reanimated";
+import { KeyboardTranslationContext, useKeyboardShift, type WindowRect } from "./context";
+import { resolveKeyboardLift } from "./policy";
+
+// iOS 15 hybrid (Expo 54 / RN 0.81.5): Reanimated driver instead of the RN 0.86 native-driver
+// RestingFrame, see scripts/patch-v0120-ios15.mjs step 17.
+
+interface KeyboardTranslateViewProps extends ViewProps {
+  children: ReactNode;
+  enabled?: boolean;
+  /** Space below the view's resting position that the keyboard may fill before the view moves. */
+  bottomClearance?: number;
+  /**
+   * Distance the view rises beyond the keyboard's overlap of the safe area, so content
+   * resting on the safe-area boundary keeps this gap above the open keyboard.
+   */
+  keyboardGap?: number;
+}
+
+// Out of flow, zero-size, at the parent's origin. The parent never moves with the keyboard, so its
+// window position is the frame's untranslated reference point.
+const PROBE_STYLE: ViewStyle = {
+  position: "absolute",
+  top: 0,
+  left: 0,
+  width: 0,
+  height: 0,
+  opacity: 0,
+};
+
+function measureProbeInWindow(probe: View): Promise<{ x: number; y: number }> {
+  return new Promise((resolve) => {
+    probe.measureInWindow((x, y) => resolve({ x, y }));
+  });
+}
+
+// Fabric's view.measure() origin and measureLayout() both ignore transforms.
+function measureFrameOrigin(frame: View): Promise<{ x: number; y: number }> {
+  return new Promise((resolve) => {
+    frame.measure((x, y) => resolve({ x, y }));
+  });
+}
+
+function measureInFrame(frame: View, element: View): Promise<WindowRect | null> {
+  return new Promise((resolve) => {
+    element.measureLayout(
+      frame,
+      (x, y, width, height) => resolve({ x, y, width, height }),
+      () => resolve(null),
+    );
+  });
+}
+
+function measureAtRestFromProbe(
+  probe: View,
+  frame: View,
+  element: View,
+): Promise<WindowRect | null> {
+  return Promise.all([
+    measureProbeInWindow(probe),
+    measureFrameOrigin(frame),
+    measureInFrame(frame, element),
+  ]).then(([parent, origin, rect]) =>
+    rect
+      ? {
+          x: parent.x + origin.x + rect.x,
+          y: parent.y + origin.y + rect.y,
+          width: rect.width,
+          height: rect.height,
+        }
+      : null,
+  );
+}
+
+export function KeyboardTranslateView({
+  children,
+  enabled = true,
+  bottomClearance = 0,
+  keyboardGap = 0,
+  style,
+  ...props
+}: KeyboardTranslateViewProps) {
+  const { shift } = useKeyboardShift();
+  const frameRef = useRef<View>(null);
+  const probeRef = useRef<View>(null);
+  const translation = useMemo(
+    () => ({ enabled, bottomClearance, keyboardGap }),
+    [bottomClearance, enabled, keyboardGap],
+  );
+  const scope = useMemo(
+    () => ({
+      translation,
+      measureAtRest: (element: View): Promise<WindowRect | null> => {
+        const frame = frameRef.current;
+        const probe = probeRef.current;
+        if (!frame || !probe) return Promise.resolve(null);
+        return measureAtRestFromProbe(probe, frame, element);
+      },
+    }),
+    [translation],
+  );
+  const keyboardStyle = useAnimatedStyle(
+    () => ({
+      transform: [{ translateY: -resolveKeyboardLift({ shift: shift.value, ...translation }) }],
+    }),
+    [translation],
+  );
+
+  return (
+    <Fragment>
+      <View ref={probeRef} collapsable={false} pointerEvents="none" style={PROBE_STYLE} />
+      <Animated.View ref={frameRef} style={[style, keyboardStyle]} {...props}>
+        <KeyboardTranslationContext.Provider value={scope}>
+          {children}
+        </KeyboardTranslationContext.Provider>
+      </Animated.View>
+    </Fragment>
+  );
+}
+`;
 
 function patchHybridSourceSoft(filePath, target, replacement, label) {
   if (!fs.existsSync(filePath)) {
@@ -1171,12 +1340,18 @@ function patchCompactMobileUI() {
   );
 
   const translateIosFile = path.join(srcRoot, "keyboard", "shift", "internal", "translate.ios.tsx");
-  replaceExact(
-    translateIosFile,
-    "Animated.add(height, Animated.multiply(progress, insets.bottom))",
-    "Animated.add(height, Animated.multiply(progress, insets.bottom > 0 ? Math.max(0, insets.bottom - 14) : 0))",
-    "KeyboardTranslateView iOS bottomInset synced with dock (-14pt)"
-  );
+  const translateIosNow = fs.readFileSync(translateIosFile, "utf8");
+  if (translateIosNow.includes("iOS 15 hybrid (Expo 54 / RN 0.81.5): Reanimated driver")) {
+    // Hybrid Reanimated driver reads the provider's `shift`, whose bottomInset is trimmed below.
+    console.log("[ui-patch] KeyboardTranslateView iOS uses provider shift (-14pt applied in KeyboardShiftProvider)");
+  } else {
+    replaceExact(
+      translateIosFile,
+      "Animated.add(height, Animated.multiply(progress, insets.bottom))",
+      "Animated.add(height, Animated.multiply(progress, insets.bottom > 0 ? Math.max(0, insets.bottom - 14) : 0))",
+      "KeyboardTranslateView iOS bottomInset synced with dock (-14pt)"
+    );
+  }
 
   const shiftProviderFile = path.join(srcRoot, "keyboard", "shift", "internal", "provider.ts");
   if (fs.existsSync(shiftProviderFile)) {

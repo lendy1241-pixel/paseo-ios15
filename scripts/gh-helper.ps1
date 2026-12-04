@@ -137,6 +137,7 @@ switch ($Action) {
             '.github/workflows/build-native-ios15-ipa.yml',
             '.github/workflows/build-trollstore-ipa.yml',
             'scripts/patch-v0120-ios15.mjs',
+            'scripts/hybrid-patches/react-native+0.81.5.patch',
             'scripts/gh-helper.ps1',
             'scripts/upload-wenshushu.ps1',
             'ios-shell/project.yml',
