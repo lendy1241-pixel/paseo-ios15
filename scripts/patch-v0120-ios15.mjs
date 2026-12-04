@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
  *   node patch-v0120-ios15.mjs pre-install   <paseo-repo-dir> [ios-target]
  *   node patch-v0120-ios15.mjs pre-prebuild  <paseo-repo-dir> [ios-target]
  *   node patch-v0120-ios15.mjs post-prebuild <paseo-repo-dir> [ios-target]
+ *   node patch-v0120-ios15.mjs verify-bundle <paseo-repo-dir>   (PASEO_JS_BUNDLE=<path> to override)
  */
 
 const [, , stage, repoDirArg, targetVersion = "15.0"] = process.argv;
@@ -138,11 +139,18 @@ function patchPreInstallExpo54Hybrid() {
     const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, "utf8"));
     rootPkg.overrides = { ...(rootPkg.overrides || {}), ...EXPO54_ROOT_OVERRIDES };
     if (rootPkg.devDependencies?.["react-dom"]) rootPkg.devDependencies["react-dom"] = "19.1.0";
+    // Root-level react pin guarantees npm hoists exactly react@19.1.0 to node_modules/react, which is
+    // what react-native's bundled renderer (react-native-renderer 19.1.0) resolves.
+    rootPkg.devDependencies = { ...(rootPkg.devDependencies || {}), react: EXPO54_APP_DEPS.react };
     fs.writeFileSync(rootPkgPath, JSON.stringify(rootPkg, null, 2) + "\n", "utf8");
     console.log("[hybrid] Updated root package.json overrides -> Expo 54 / RN 0.81.5");
   }
 
-  // 3. Align react/react-native versions across sibling workspace package.json files
+  // 3. Align EVERY pinned package (react / react-dom / react-native / expo / ...) across sibling workspace
+  // package.json files. npm 10 (Node 22 on CI) does NOT apply root overrides to workspace direct deps:
+  // packages/website's `react: ^19.1.4` resolved to 19.3.1 and got hoisted to node_modules/react, so
+  // react-native-renderer 19.1.0 saw React 19.3.1 -> "Incompatible React versions" (R3 boot crash),
+  // while packages/app and packages/plugin each got their own nested react 19.1.0 (3 React copies).
   const pkgsDir = path.join(repoDir, "packages");
   if (fs.existsSync(pkgsDir)) {
     for (const ent of fs.readdirSync(pkgsDir, { withFileTypes: true })) {
@@ -150,16 +158,19 @@ function patchPreInstallExpo54Hybrid() {
       const pkgPath = path.join(pkgsDir, ent.name, "package.json");
       if (!fs.existsSync(pkgPath)) continue;
       const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-      let changed = false;
+      const changes = [];
       for (const field of ["dependencies", "devDependencies"]) {
         if (!pkg[field]) continue;
-        if (pkg[field].react === "19.2.3") { pkg[field].react = "19.1.0"; changed = true; }
-        if (pkg[field]["react-dom"] === "19.2.3") { pkg[field]["react-dom"] = "19.1.0"; changed = true; }
-        if (pkg[field]["react-native"] === "0.86.3") { pkg[field]["react-native"] = "0.81.5"; changed = true; }
+        for (const [name, want] of Object.entries(EXPO54_ROOT_OVERRIDES)) {
+          const have = pkg[field][name];
+          if (typeof have !== "string" || have === want || /^(workspace:|file:|link:)/.test(have)) continue;
+          pkg[field][name] = want;
+          changes.push(`${name} ${have}->${want}`);
+        }
       }
-      if (changed) {
+      if (changes.length > 0) {
         fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n", "utf8");
-        console.log(`[hybrid] Aligned React/RN versions in packages/${ent.name}/package.json`);
+        console.log(`[hybrid] Aligned packages/${ent.name}/package.json: ${changes.join(", ")}`);
       }
     }
   }
@@ -1209,6 +1220,37 @@ function verifyHybridRuntimeDeps() {
     }
   }
 
+  // Every bundled origin must resolve the SAME physical react / react-dom / react-native copy
+  // (react-native's renderer, expo-router, React Navigation, the app and the workspace packages it links).
+  const origins = [
+    appDir,
+    path.join(repoDir, "node_modules", "react-native"),
+    path.join(repoDir, "node_modules", "expo-router"),
+    path.join(repoDir, "node_modules", "@react-navigation", "native"),
+  ];
+  const appPkgJson = JSON.parse(fs.readFileSync(path.join(appDir, "package.json"), "utf8"));
+  for (const dep of Object.keys({ ...appPkgJson.dependencies, ...appPkgJson.devDependencies })) {
+    const hit = resolveInstalledPkg(appDir, dep);
+    if (!hit) continue;
+    const real = fs.realpathSync(path.dirname(hit.pkgJsonPath));
+    if (real.startsWith(path.join(fs.realpathSync(repoDir), "packages") + path.sep)) origins.push(real);
+  }
+  for (const name of ["react", "react-dom", "react-native"]) {
+    const copies = new Map();
+    for (const origin of origins) {
+      if (!fs.existsSync(origin)) continue;
+      const hit = resolveInstalledPkg(origin, name);
+      if (!hit) continue;
+      const real = fs.realpathSync(path.dirname(hit.pkgJsonPath));
+      if (!copies.has(real)) copies.set(real, { version: hit.pkg.version, from: [] });
+      copies.get(real).from.push(path.relative(repoDir, origin) || ".");
+    }
+    if (copies.size > 1) {
+      const detail = [...copies].map(([p, c]) => `${path.relative(repoDir, p)}@${c.version} <- ${c.from.join(", ")}`);
+      problems.push(`multiple ${name} copies would be bundled:\n    ${detail.join("\n    ")}`);
+    }
+  }
+
   if (problems.length > 0) {
     throw new Error(`[hybrid] Expo 54 runtime dependency verification failed:\n  ${problems.join("\n  ")}`);
   }
@@ -1216,6 +1258,43 @@ function verifyHybridRuntimeDeps() {
     "[hybrid] Verified Expo 54 runtime stack: " +
       Object.entries(resolved).map(([k, v]) => `${k}@${v}`).join(", ")
   );
+}
+
+// Post-build guard on the plain-text (pre-Hermes) Metro bundle: exactly one React core module whose
+// version matches the installed react (= the version react-native-renderer hard-checks at init).
+function verifyJsBundleSingleReact(bundlePath) {
+  const hybrid = fs.existsSync(path.join(repoDir, ".paseo-hybrid-expo54"));
+  if (!fs.existsSync(bundlePath)) {
+    const msg = `[bundle] JS bundle not found: ${bundlePath}`;
+    if (hybrid) throw new Error(msg);
+    console.warn(msg);
+    return;
+  }
+  const want = resolveInstalledPkg(appDir, "react")?.pkg.version;
+  const lines = fs.readFileSync(bundlePath, "utf8").split("\n");
+  const found = [];
+  let licenseFile = null;
+  for (const line of lines) {
+    if (line.startsWith("__d(function")) licenseFile = null;
+    const lic = line.match(/^\s*\*\s+(react(?:-dom)?(?:-[a-z-]+)?\.production\.js)\s*$/);
+    if (lic) licenseFile = lic[1];
+    const ver = line.match(/^\s*exports\.version = "([^"]+)";/);
+    if (ver && licenseFile) found.push({ file: licenseFile, version: ver[1] });
+  }
+  const reactCores = found.filter((f) => f.file === "react.production.js");
+  const summary = found.map((f) => `${f.file}@${f.version}`).join(", ") || "(none)";
+  const problems = [];
+  if (reactCores.length !== 1) problems.push(`expected exactly 1 react.production.js module, found ${reactCores.length}`);
+  for (const f of found) {
+    if (want && f.version !== want) problems.push(`${f.file}@${f.version} != installed react@${want}`);
+  }
+  if (problems.length > 0) {
+    const msg = `[bundle] React copies in ${path.basename(bundlePath)}: ${summary}\n  ${problems.join("\n  ")}`;
+    if (hybrid) throw new Error(msg);
+    console.warn(msg);
+    return;
+  }
+  console.log(`[bundle] Verified single React copy in JS bundle: ${summary}`);
 }
 
 if (stage === "pre-install") {
@@ -1229,6 +1308,11 @@ if (stage === "pre-install") {
 } else if (stage === "post-prebuild") {
   patchReactNativeMinIos();
   patchPodsAndPodfile();
+} else if (stage === "verify-bundle") {
+  verifyJsBundleSingleReact(
+    process.env.PASEO_JS_BUNDLE ||
+      path.join(appDir, "ios", "DerivedData", "Build", "Products", "Release-iphoneos", "main.jsbundle")
+  );
 } else {
   console.error(`Unknown stage: ${stage}`);
   process.exit(1);

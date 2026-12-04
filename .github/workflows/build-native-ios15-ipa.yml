@@ -98,6 +98,10 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build 2>&1 | tee "$GITHUB_WORKSPACE/xcodebuild.log"
 
+      - name: Verify single React copy in JS bundle
+        run: |
+          node scripts/patch-v0120-ios15.mjs verify-bundle paseo-src "${{ inputs.ios_target || '15.0' }}"
+
       - name: Upload build log on failure
         if: failure()
         uses: actions/upload-artifact@v4
