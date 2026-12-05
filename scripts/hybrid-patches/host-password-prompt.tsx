@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Text, View } from "react-native";
+import { Keyboard, Text, View } from "react-native";
 import {
   BottomSheetBackdrop,
   BottomSheetModal,
@@ -15,13 +15,17 @@ import {
   type SheetHeader,
 } from "@/components/adaptive-modal-sheet";
 import { Button } from "@/components/ui/button";
+import { BottomSheetScope, type AttachSheetContentDrag } from "@/components/ui/bottom-sheet-scope";
 import { i18n } from "@/i18n/i18next";
 import { getHostRuntimeStore, useHosts } from "@/runtime/host-runtime";
 
 // iOS 15 hybrid build: enter the daemon password for an already-paired host, in the app's own
 // sheet style (same input/button as the pairing-link password field). The sheet cannot be
 // dismissed (no backdrop tap, no swipe, no close button): a dismissed prompt left the agent screen
-// stuck on "正在重新连接". It closes once the host is online again. Copied into
+// stuck on "正在重新连接". It closes once the host is online again.
+// The input must be Gorhom's BottomSheetTextInput (BottomSheetScope + variant="bottom-sheet"):
+// Gorhom only moves the sheet above the keyboard once a sheet input reports focus; a plain
+// TextInput left the sheet under the keyboard with no way out (R5 bug). Copied into
 // packages/app/src/hosts by scripts/patch-v0120-ios15.mjs step 18.
 
 export type HostAuthFailure = "password_required" | "incorrect_password";
@@ -178,6 +182,7 @@ const styles = StyleSheet.create((theme) => ({
 }));
 
 const NOOP = () => {};
+const NO_CONTENT_DRAG: AttachSheetContentDrag = () => NOOP;
 
 function renderBlockingBackdrop(props: BottomSheetBackdropProps) {
   // Dims the app and swallows taps: the prompt can't be dismissed by tapping outside it.
@@ -188,6 +193,7 @@ function renderBlockingBackdrop(props: BottomSheetBackdropProps) {
       appearsOnIndex={0}
       disappearsOnIndex={-1}
       pressBehavior="none"
+      onPress={Keyboard.dismiss}
     />
   );
 }
@@ -304,42 +310,45 @@ function HostPasswordSheetContent({
       stackBehavior="push"
       onDismiss={handleDismiss}
     >
-      <BottomSheetView testID="host-password-sheet">
-        <SheetHeaderView header={header} onClose={NOOP} showCloseButton={false} />
-        <View style={bodyStyle}>
-          <Text style={styles.helper}>{hostAuthMessage(request.reason)}</Text>
+      <BottomSheetScope attachContentDrag={NO_CONTENT_DRAG}>
+        <BottomSheetView testID="host-password-sheet">
+          <SheetHeaderView header={header} onClose={NOOP} showCloseButton={false} />
+          <View style={bodyStyle}>
+            <Text style={styles.helper}>{hostAuthMessage(request.reason)}</Text>
 
-          <View style={styles.field}>
-            <Text style={styles.label}>{zh("主机密码", "Host password")}</Text>
-            <AdaptiveTextInput
-              testID="host-password-input"
-              accessibilityLabel={zh("主机密码", "Host password")}
-              placeholder={zh("主机密码", "Host password")}
-              onChangeText={setPassword}
-              onSubmitEditing={handleSubmitPress}
-              returnKeyType="go"
-              autoFocus
-              autoCapitalize="none"
-              autoCorrect={false}
-              secureTextEntry
-              editable={!busy}
-              style={styles.input}
-            />
-            {errorMessage ? <Text style={styles.error}>{errorMessage}</Text> : null}
+            <View style={styles.field}>
+              <Text style={styles.label}>{zh("主机密码", "Host password")}</Text>
+              <AdaptiveTextInput
+                testID="host-password-input"
+                variant="bottom-sheet"
+                accessibilityLabel={zh("主机密码", "Host password")}
+                placeholder={zh("主机密码", "Host password")}
+                onChangeText={setPassword}
+                onSubmitEditing={handleSubmitPress}
+                returnKeyType="go"
+                autoFocus
+                autoCapitalize="none"
+                autoCorrect={false}
+                secureTextEntry
+                editable={!busy}
+                style={styles.input}
+              />
+              {errorMessage ? <Text style={styles.error}>{errorMessage}</Text> : null}
+            </View>
+
+            <Button
+              variant="default"
+              onPress={handleSubmitPress}
+              disabled={busy}
+              testID="host-password-submit"
+              accessibilityRole="button"
+              accessibilityLabel={zh("连接", "Connect")}
+            >
+              {busy ? zh("连接中…", "Connecting…") : zh("连接", "Connect")}
+            </Button>
           </View>
-
-          <Button
-            variant="default"
-            onPress={handleSubmitPress}
-            disabled={busy}
-            testID="host-password-submit"
-            accessibilityRole="button"
-            accessibilityLabel={zh("连接", "Connect")}
-          >
-            {busy ? zh("连接中…", "Connecting…") : zh("连接", "Connect")}
-          </Button>
-        </View>
-      </BottomSheetView>
+        </BottomSheetView>
+      </BottomSheetScope>
     </BottomSheetModal>
   );
 }
