@@ -1559,6 +1559,109 @@ function patchCompactMobileUI() {
       );
     }
   }
+
+  // 9. Assistant markdown images: fit the box to the image instead of a fixed 320pt box.
+  patchMarkdownImageFitHeight(srcRoot);
+}
+
+// Upstream draws every block markdown image (tool screenshots included) in a fixed 320pt-tall
+// box with resizeMode "contain". On a phone a wide screenshot is only ~200pt tall, so the box
+// leaves big blank bands above and below it. `maxHeight` sizes the box as
+// min(320, width * imageHeight / imageWidth) instead.
+//
+// `maxHeight` alone is not enough on iOS: Fabric measures markdown off the main thread
+// (view-free measurement) with freshly created ENRMImageAttachments. Their downloader completes
+// synchronously on cache hits and local files, but -handleLoadedImage: re-dispatches to main, so
+// `originalImage` is still nil while the box is measured and the full 320pt fallback is reserved
+// (blank space would just move below the image). The native edit records the image before that
+// dispatch. That branch only runs synchronously inside -startDownloadingImage, which only -init
+// calls, so no other thread can see the attachment yet; the main-thread block later assigns the
+// same object (a no-op). Only boxes sized by maxHeight read `originalImage` during measurement.
+//
+// All-or-nothing: either both edits are applied or neither (the fixed 320pt box stays).
+function patchMarkdownImageFitHeight(srcRoot) {
+  const label = "Markdown image box fits the image (maxHeight 320)";
+  const stylesFile = path.join(srcRoot, "components", "markdown", "styles.ts");
+  const libDir = path.join(repoDir, "packages", "react-native-enriched-markdown");
+  const attachmentFile = path.join(libDir, "ios", "attachments", "ENRMImageAttachment.m");
+  const segmentedViewFile = path.join(libDir, "ios", "EnrichedMarkdown.mm");
+  const normalizeFile = path.join(libDir, "src", "normalizeMarkdownStyle.ts");
+
+  const styleTarget = `image: { ...block, height: 320, resizeMode: "contain", borderRadius: 8 },`;
+  const styleReplacement = `image: { ...block, height: 320, maxHeight: 320, resizeMode: "contain", borderRadius: 8 },`;
+  const nativeMarker = "[paseo-ios15] record the image for off-main measurement";
+  const nativeTarget = `  if (!NSThread.isMainThread) {
+    dispatch_async(dispatch_get_main_queue(), ^{ [self handleLoadedImage:image]; });
+    return;
+  }`;
+  const nativeReplacement = `  if (!NSThread.isMainThread) {
+    // ${nativeMarker}: only reached synchronously from
+    // -startDownloadingImage inside -init, before any other thread can see this attachment.
+    // View-free measurement then sizes maxHeight boxes from the real aspect ratio; the main-thread
+    // block below assigns the same object again.
+    if (!_originalImage) {
+      _originalImage = image;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{ [self handleLoadedImage:image]; });
+    return;
+  }`;
+
+  const read = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n") : null);
+  const occurrences = (src, target) => src.split(target).length - 1;
+  const stylesSrc = read(stylesFile);
+  const nativeSrc = read(attachmentFile);
+  const segmentedSrc = read(segmentedViewFile);
+  const normalizeSrc = read(normalizeFile);
+
+  const styleState =
+    stylesSrc === null
+      ? "missing"
+      : stylesSrc.includes(styleReplacement)
+        ? "done"
+        : occurrences(stylesSrc, styleTarget) === 1
+          ? "todo"
+          : "unknown";
+  const libSupportsMaxHeight =
+    nativeSrc !== null &&
+    nativeSrc.includes("if (self.cachedMaxHeight > 0) {") &&
+    nativeSrc.includes("RCTUIImage *source = self.originalImage;") &&
+    segmentedSrc !== null &&
+    segmentedSrc.includes("- (void)imageAttachmentDidResolveLayout") &&
+    normalizeSrc !== null &&
+    normalizeSrc.includes("maxHeight");
+  const nativeState =
+    nativeSrc === null
+      ? "missing"
+      : nativeSrc.includes(nativeMarker)
+        ? "done"
+        : libSupportsMaxHeight && occurrences(nativeSrc, nativeTarget) === 1
+          ? "todo"
+          : "unknown";
+
+  const usable = (state) => state === "todo" || state === "done";
+  if (!usable(styleState) || !usable(nativeState)) {
+    if (styleState === "done" || nativeState === "done") {
+      throw new Error(
+        `[ui-patch] ${label}: half applied (styles.ts ${styleState}, ENRMImageAttachment.m ${nativeState})`
+      );
+    }
+    console.warn(
+      `[ui-patch] SKIPPED ${label}: styles.ts ${styleState}, vendored ENRMImageAttachment.m ${nativeState} (fixed 320pt box kept)`
+    );
+    return;
+  }
+  if (nativeState === "todo") {
+    fs.writeFileSync(attachmentFile, nativeSrc.replace(nativeTarget, nativeReplacement), "utf8");
+  }
+  if (styleState === "todo") {
+    fs.writeFileSync(stylesFile, stylesSrc.replace(styleTarget, styleReplacement), "utf8");
+  }
+  console.log(
+    `[ui-patch] Applied ${label} (styles.ts ${styleState}, ENRMImageAttachment.m ${nativeState}) -> ${path.relative(
+      repoDir,
+      stylesFile
+    )}, ${path.relative(repoDir, attachmentFile)}`
+  );
 }
 
 function verifyNoStaleExpo56Plus() {
