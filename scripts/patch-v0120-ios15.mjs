@@ -1562,6 +1562,8 @@ function patchCompactMobileUI() {
 
   // 9. Assistant markdown images: fit the box to the image instead of a fixed 320pt box.
   patchMarkdownImageFitHeight(srcRoot);
+  // 10. ...and give that box its final height on the first layout (no jump while scrolling).
+  patchMarkdownImageKnownSize(srcRoot);
 }
 
 // Upstream draws every block markdown image (tool screenshots included) in a fixed 320pt-tall
@@ -1662,6 +1664,213 @@ function patchMarkdownImageFitHeight(srcRoot) {
       stylesFile
     )}, ${path.relative(repoDir, attachmentFile)}`
   );
+}
+
+// R8: R7 sized the image box from the loaded image, so every remount (list recycling while
+// scrolling, each streaming chunk) went: square pending placeholder (320pt) -> new attachment
+// measured at the 320pt fallback -> shrink after load. The height bouncing made the chat flicker.
+// Now the box height is known before the image loads:
+//  - JS remembers each image's decoded size (Image.getSize already runs before an image is shown)
+//    and appends it to the markdown image URL as "#paseo-size=WxH".
+//  - The native attachment strips that fragment before loading and sizes the box as
+//    min(320, width * h / w, h) (no upscaling of small images) from its very first layout.
+//  - A remounted image whose size is known reserves its final box with a transparent pixel while
+//    its file URL is re-acquired, instead of flashing the square pending placeholder.
+//  - A never-seen image's pending placeholder is 16:9 instead of 320pt square, so its single
+//    first-load change is small.
+// All-or-nothing across the four files; requires the R7 maxHeight style.
+function patchMarkdownImageKnownSize(srcRoot) {
+  const label = "Markdown image box height known before load (#paseo-size)";
+  const libDir = path.join(repoDir, "packages", "react-native-enriched-markdown");
+  const files = {
+    styles: path.join(srcRoot, "components", "markdown", "styles.ts"),
+    images: path.join(srcRoot, "components", "markdown", "images.ts"),
+    source: path.join(srcRoot, "components", "markdown", "source.ts"),
+    renderer: path.join(srcRoot, "components", "markdown", "renderer.tsx"),
+    native: path.join(libDir, "ios", "attachments", "ENRMImageAttachment.m"),
+  };
+  const read = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n") : null);
+  const srcs = Object.fromEntries(Object.entries(files).map(([key, file]) => [key, read(file)]));
+  if (!srcs.styles || !srcs.styles.includes("height: 320, maxHeight: 320,")) {
+    console.warn(`[ui-patch] SKIPPED ${label}: R7 maxHeight image style not applied`);
+    return;
+  }
+
+  const marker = "[paseo-ios15] known image size";
+  const edits = {
+    images: [
+      {
+        target: `export interface MarkdownImageContext {`,
+        replacement: `// ${marker}: remember decoded image sizes so the native box gets its final height on the
+// first layout (no 320pt-then-shrink jump while scrolling or streaming). The size rides on the
+// image URL as a "#paseo-size=WxH" fragment that the native attachment strips before loading.
+const MARKDOWN_IMAGE_SIZE_FRAGMENT = "#paseo-size=";
+const MARKDOWN_IMAGE_SIZE_LIMIT = 1000;
+const MARKDOWN_IMAGE_RESERVED =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+const markdownImageSizes = new Map<string, { width: number; height: number }>();
+
+function rememberMarkdownImageSize(key: string, width: number, height: number) {
+  if (!(width > 0 && height > 0)) return;
+  markdownImageSizes.delete(key);
+  markdownImageSizes.set(key, {
+    width: Math.max(1, Math.round(width)),
+    height: Math.max(1, Math.round(height)),
+  });
+  if (markdownImageSizes.size > MARKDOWN_IMAGE_SIZE_LIMIT) {
+    const oldest = markdownImageSizes.keys().next().value;
+    if (oldest !== undefined) markdownImageSizes.delete(oldest);
+  }
+}
+
+function withMarkdownImageSize(url: string, size: { width: number; height: number }) {
+  return \`\${url}\${MARKDOWN_IMAGE_SIZE_FRAGMENT}\${size.width}x\${size.height}\`;
+}
+
+/** The pressed image URL without the size fragment; null for a layout-only placeholder. */
+export function readPressedMarkdownImageUrl(url: string): string | null {
+  const index = url.lastIndexOf(MARKDOWN_IMAGE_SIZE_FRAGMENT);
+  const target = index >= 0 ? url.slice(0, index) : url;
+  return target === MARKDOWN_IMAGE_RESERVED ? null : target;
+}
+
+export interface MarkdownImageContext {`,
+      },
+      {
+        target: `  const sources = [...new Set(prepared.images.map((image) => image.source))];\n`,
+        replacement: `  const sources = [...new Set(prepared.images.map((image) => image.source))];
+  const sizeKeys = sources.map(
+    (source) =>
+      \`\${context.serverId ?? ""}|\${context.workspaceRoot ?? ""}|\${context.filePath ?? ""}|\${source}\`,
+  );
+  const knownSizes = sources.map((_source, index) => markdownImageSizes.get(sizeKeys[index]!));
+`,
+      },
+      {
+        target: `        return decodeMarkdownImage(uri, Image.getSize);`,
+        replacement: `        const sizeKey = sizeKeys[index]!;
+        return decodeMarkdownImage(uri, (target, success, failure) =>
+          Image.getSize(
+            target,
+            (width, height) => {
+              rememberMarkdownImageSize(sizeKey, width, height);
+              success(width, height);
+            },
+            failure,
+          ),
+        );`,
+      },
+      {
+        target: `      decoded: decoded[index].data === true,`,
+        replacement: `      decoded:
+        decoded[index].data === true ||
+        (knownSizes[index] !== undefined && displayUrls[index] !== undefined),`,
+      },
+      {
+        target: `  return {\n    markdown: prepared.render(resolved, unavailableImages, pendingImages),`,
+        replacement: `  const sizedUrls = new Map(resolved);
+  const reservedImages = new Set<string>();
+  sources.forEach((source, index) => {
+    const size = knownSizes[index];
+    if (!size) return;
+    const url = resolved.get(source);
+    if (statuses[index] === "ready" && url) {
+      sizedUrls.set(source, withMarkdownImageSize(url, size));
+    } else if (statuses[index] === "pending") {
+      sizedUrls.set(source, withMarkdownImageSize(MARKDOWN_IMAGE_RESERVED, size));
+      reservedImages.add(source);
+    }
+  });
+  const sizedPendingImages = new Set(
+    [...pendingImages].filter((source) => !reservedImages.has(source)),
+  );
+  return {
+    markdown: prepared.render(sizedUrls, unavailableImages, sizedPendingImages),`,
+      },
+    ],
+    source: [
+      {
+        target: `        if (pending && !unavailable) url = PENDING_MARKDOWN_IMAGE;`,
+        replacement: `        // ${marker}: a 16:9 pending box instead of the 640x640 placeholder's 320pt square.
+        if (pending && !unavailable) url = \`\${PENDING_MARKDOWN_IMAGE}#paseo-size=1600x900\`;`,
+      },
+    ],
+    renderer: [
+      {
+        target: `import { useMarkdownSource, type MarkdownImageContext } from "./images";`,
+        replacement: `import {
+  readPressedMarkdownImageUrl,
+  useMarkdownSource,
+  type MarkdownImageContext,
+} from "./images";`,
+      },
+      {
+        target: `    if (url !== PENDING_MARKDOWN_IMAGE) setImage({ type: "uri", uri: url });`,
+        replacement: `    // ${marker}: strip the size fragment; ignore placeholders.
+    const target = readPressedMarkdownImageUrl(url);
+    if (target && target !== PENDING_MARKDOWN_IMAGE) setImage({ type: "uri", uri: target });`,
+      },
+    ],
+    native: [
+      {
+        target: `@property (nonatomic, assign) CGFloat cachedAspectRatio;\n`,
+        replacement: `@property (nonatomic, assign) CGFloat cachedAspectRatio;
+@property (nonatomic, assign) CGSize paseoKnownImageSize;
+`,
+      },
+      {
+        target: `    _imageURL = imageURL;\n`,
+        replacement: `    // ${marker}: "#paseo-size=WxH" appended by the app; strip it before loading.
+    NSRange paseoSizeRange = [imageURL rangeOfString:@"#paseo-size=" options:NSBackwardsSearch];
+    if (paseoSizeRange.location != NSNotFound) {
+      NSArray<NSString *> *parts =
+          [[imageURL substringFromIndex:NSMaxRange(paseoSizeRange)] componentsSeparatedByString:@"x"];
+      if (parts.count == 2 && parts[0].doubleValue > 0 && parts[1].doubleValue > 0) {
+        _paseoKnownImageSize = CGSizeMake(parts[0].doubleValue, parts[1].doubleValue);
+      }
+      imageURL = [imageURL substringToIndex:paseoSizeRange.location];
+    }
+    _imageURL = imageURL;
+`,
+      },
+      {
+        target: `  if (self.cachedMaxHeight > 0) {\n    RCTUIImage *source = self.originalImage;\n`,
+        replacement: `  if (self.cachedMaxHeight > 0) {
+    // ${marker}: final height from the first layout; never upscale small images.
+    CGSize known = self.paseoKnownImageSize;
+    if (known.width > 0 && known.height > 0 && width > 0) {
+      return MAX(1.0, MIN(MIN(self.cachedMaxHeight, known.height), width * known.height / known.width));
+    }
+    RCTUIImage *source = self.originalImage;
+`,
+      },
+    ],
+  };
+
+  const states = {};
+  for (const [key, list] of Object.entries(edits)) {
+    const src = srcs[key];
+    if (src === null) states[key] = "missing";
+    else if (src.includes(marker)) states[key] = "done";
+    else if (list.every(({ target }) => src.split(target).length - 1 === 1)) states[key] = "todo";
+    else states[key] = "unknown";
+  }
+  const summary = Object.entries(states)
+    .map(([key, state]) => `${key} ${state}`)
+    .join(", ");
+  const values = Object.values(states);
+  if (!values.every((state) => state === "todo" || state === "done")) {
+    if (values.includes("done")) throw new Error(`[ui-patch] ${label}: half applied (${summary})`);
+    console.warn(`[ui-patch] SKIPPED ${label}: ${summary}`);
+    return;
+  }
+  for (const [key, list] of Object.entries(edits)) {
+    if (states[key] !== "todo") continue;
+    let src = srcs[key];
+    for (const { target, replacement } of list) src = src.replace(target, () => replacement);
+    fs.writeFileSync(files[key], src, "utf8");
+  }
+  console.log(`[ui-patch] Applied ${label} (${summary})`);
 }
 
 function verifyNoStaleExpo56Plus() {
