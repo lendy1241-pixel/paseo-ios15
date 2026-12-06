@@ -141,6 +141,7 @@ switch ($Action) {
             'scripts/patch-v0120-ios15.mjs',
             'scripts/hybrid-patches/react-native+0.81.5.patch',
             'scripts/hybrid-patches/host-password-prompt.tsx',
+            'scripts/hybrid-patches/svg-preview.tsx',
             'scripts/gh-helper.ps1',
             'scripts/upload-wenshushu.ps1',
             'ios-shell/project.yml',

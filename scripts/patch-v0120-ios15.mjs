@@ -760,6 +760,200 @@ export const useEffectEvent: <T extends AnyFunction>(callback: T) => T =
   // keyboard stays up, covering the sheet. AdaptiveModalSheet already calls Keyboard.dismiss() when
   // it opens; give DetailsSheet the same behaviour.
   patchDetailsSheetKeyboard(srcRoot);
+
+  // 20. Render SVG files natively inside a sandboxed WKWebView (with Preview/Source toggle) instead
+  // of expo-image / SDWebImageSVGCoder (CoreSVG crashes on iOS 15 animated/complex SVGs), and
+  // block SVG URIs from reaching expo-image's measureImage / ViewportImage on native.
+  patchSvgPreviewSupport(srcRoot);
+}
+
+function patchStrictFile(filePath, marker, edits, label) {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`[hybrid] ${label}: file not found: ${path.relative(repoDir, filePath)}`);
+  }
+  let src = fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
+  if (src.includes(marker)) {
+    console.log(`[hybrid] Already applied ${label} -> ${path.relative(repoDir, filePath)}`);
+    return;
+  }
+  for (const [target, , desc] of edits) {
+    const normalizedTarget = target.replace(/\r\n/g, "\n");
+    const count = src.split(normalizedTarget).length - 1;
+    if (count !== 1) {
+      throw new Error(
+        `[hybrid] ${label}: expected 1 match for "${desc}" in ${path.relative(repoDir, filePath)}, found ${count}`
+      );
+    }
+  }
+  for (const [target, replacement] of edits) {
+    const normalizedTarget = target.replace(/\r\n/g, "\n");
+    src = src.replace(normalizedTarget, () => replacement);
+  }
+  fs.writeFileSync(filePath, src, "utf8");
+  console.log(`[hybrid] Applied ${label} (${edits.length} edit(s)) -> ${path.relative(repoDir, filePath)}`);
+}
+
+function patchSvgPreviewSupport(srcRoot) {
+  const svgPreviewSrc = path.join(HYBRID_PATCHES_DIR, "svg-preview.tsx");
+  if (!fs.existsSync(svgPreviewSrc)) {
+    throw new Error(`[hybrid] Missing SVG preview patch asset: ${svgPreviewSrc}`);
+  }
+  const svgPreviewDest = path.join(srcRoot, "file-panels", "svg-preview.tsx");
+  fs.mkdirSync(path.dirname(svgPreviewDest), { recursive: true });
+  fs.copyFileSync(svgPreviewSrc, svgPreviewDest);
+  console.log(`[hybrid] Wrote SVG preview -> ${path.relative(repoDir, svgPreviewDest)}`);
+
+  const builtinPath = path.join(srcRoot, "file-panels", "builtin.tsx");
+  patchStrictFile(
+    builtinPath,
+    "./svg-preview",
+    [
+      [
+        'import { useCallback, useState } from "react";',
+        'import { useCallback, useEffect, useState } from "react";',
+        "react useEffect import",
+      ],
+      [
+        'import { ZoomableImage } from "@/components/zoomable-viewport/image";',
+        'import { useTranslation } from "react-i18next";\nimport { ZoomableImage } from "@/components/zoomable-viewport/image";\nimport { isWeb } from "@/constants/platform";',
+        "useTranslation and isWeb imports",
+      ],
+      [
+        'import { FileHtmlPreview } from "./html-preview";',
+        'import { FileHtmlPreview } from "./html-preview";\nimport { FileSvgPreview } from "./svg-preview";',
+        "FileSvgPreview import",
+      ],
+      [
+        `/** The page owns its scrolling, so there is no ScrollView around it. */
+function HtmlPreview({ text }: TextFilePreviewProps) {
+  return (
+    <View style={styles.container}>
+      <FileHtmlPreview html={text} testID="file-html-preview" />
+    </View>
+  );
+}
+
+function ImagePanel({ file }: PluginFilePanelProps) {
+  const url = useFileUrl(file);
+  if (url.status === "loading") return <FilePanelLoading />;
+  if (url.status === "error") return <FilePanelError message={url.error.message} />;
+  return <ZoomableImage uri={url.url} testID="image-file-preview" />;
+}`,
+        `/** The page owns its scrolling, so there is no ScrollView around it. */
+function HtmlPreview({ text }: TextFilePreviewProps) {
+  return (
+    <View style={styles.container}>
+      <FileHtmlPreview html={text} testID="file-html-preview" />
+    </View>
+  );
+}
+
+// [paseo-ios15] render SVG natively inside a sandboxed WKWebView with Preview/Source toggle
+function SvgPreview({ text }: TextFilePreviewProps) {
+  return (
+    <View style={styles.container}>
+      <FileSvgPreview svg={text} testID="file-svg-preview" />
+    </View>
+  );
+}
+
+function isSvgFile(file: PluginFilePanelProps["file"]): boolean {
+  return (
+    file.extension.toLowerCase() === "svg" ||
+    file.mimeType.toLowerCase().includes("svg")
+  );
+}
+
+function RasterImagePanel({ file }: PluginFilePanelProps) {
+  const url = useFileUrl(file);
+  const { t } = useTranslation();
+  const [failed, setFailed] = useState(false);
+  const readyUrl = url.status === "ready" ? url.url : null;
+  useEffect(() => {
+    setFailed(false);
+  }, [readyUrl]);
+  const handleError = useCallback(() => setFailed(true), []);
+  if (url.status === "loading") return <FilePanelLoading />;
+  if (url.status === "error") return <FilePanelError message={url.error.message} />;
+  if (failed) return <FilePanelError message={t("panels.file.failedToLoad")} />;
+  return <ZoomableImage uri={url.url} onError={handleError} testID="image-file-preview" />;
+}
+
+function ImagePanel(props: PluginFilePanelProps) {
+  if (!isWeb && isSvgFile(props.file)) {
+    return <TextFilePanel {...props} preview={SvgPreview} />;
+  }
+  return <RasterImagePanel {...props} />;
+}`,
+        "SvgPreview + RasterImagePanel + ImagePanel dispatcher",
+      ],
+    ],
+    "SVG preview panel + raster error fallback"
+  );
+
+  const zoomableImagePath = path.join(srcRoot, "components", "zoomable-viewport", "image.tsx");
+  patchStrictFile(
+    zoomableImagePath,
+    "[paseo-ios15] block native SVG rendering",
+    [
+      [
+        'import { View, type StyleProp, type ViewStyle } from "react-native";',
+        'import { Platform, View, type StyleProp, type ViewStyle } from "react-native";',
+        "Platform import",
+      ],
+      [
+        "// Expo Image draws SVG as well as raster images; React Native's Image cannot draw SVG on native.\nconst ViewportImage = withUnistyles(Image);",
+        `// Expo Image draws SVG as well as raster images; React Native's Image cannot draw SVG on native.
+const ViewportImage = withUnistyles(Image);
+
+// [paseo-ios15] block native SVG rendering in expo-image (SDWebImageSVGCoder/CoreSVG crashes on iOS 15)
+function isSvgUri(uri: string): boolean {
+  const trimmed = uri.trim();
+  if (/^data:image\\/svg\\+xml(?:[;,]|$)/i.test(trimmed)) return true;
+  const clean = trimmed.split(/[?#]/, 1)[0] ?? "";
+  return clean.toLowerCase().endsWith(".svg");
+}`,
+        "isSvgUri helper",
+      ],
+      [
+        `  const handleLoad = useCallback(() => setPaintedUri(uri), [uri]);
+
+  useEffect(() => {
+    if (contentSize) return;`,
+        `  const handleLoad = useCallback(() => setPaintedUri(uri), [uri]);
+  const blockedSvg = Platform.OS !== "web" && isSvgUri(uri);
+
+  useEffect(() => {
+    if (blockedSvg) {
+      let active = true;
+      queueMicrotask(() => {
+        if (active) onError?.();
+      });
+      return () => {
+        active = false;
+      };
+    }
+    if (contentSize) return;`,
+        "blockedSvg guard in useEffect",
+      ],
+      [
+        `  }, [contentSize, onError, uri]);
+
+  // Paint nothing until the image can be fitted: an unfitted image fills the whole area for the
+  // frames before the size arrives, then jumps to its fitted box. Then keep the viewport, toolbar
+  // included, hidden until the image itself has loaded, so they appear together.
+  if (!resolvedSize) {`,
+        `  }, [blockedSvg, contentSize, onError, uri]);
+
+  // Paint nothing until the image can be fitted: an unfitted image fills the whole area for the
+  // frames before the size arrives, then jumps to its fitted box. Then keep the viewport, toolbar
+  // included, hidden until the image itself has loaded, so they appear together.
+  if (blockedSvg || !resolvedSize) {`,
+        "blockedSvg guard in render and deps",
+      ],
+    ],
+    "ZoomableImage native SVG block"
+  );
 }
 
 function patchDetailsSheetKeyboard(srcRoot) {
@@ -2029,11 +2223,124 @@ function verifyJsBundleSingleReact(bundlePath) {
   console.log(`[bundle] Verified single React copy in JS bundle: ${summary}`);
 }
 
+function patchExpoImageNativeSafety() {
+  if (!fs.existsSync(path.join(repoDir, ".paseo-hybrid-expo54"))) return;
+  const expoImagePkg = resolveInstalledPkg(appDir, "expo-image");
+  if (!expoImagePkg) {
+    throw new Error("[hybrid] expo-image package not found from packages/app");
+  }
+  const expoImageIosDir = path.join(path.dirname(expoImagePkg.pkgJsonPath), "ios");
+
+  patchStrictFile(
+    path.join(expoImageIosDir, "ImageModule.swift"),
+    "[paseo-ios15] disable CoreSVG coder",
+    [
+      [
+        "    SDImageCodersManager.shared.addCoder(SDImageSVGCoder.shared)",
+        "    // [paseo-ios15] disable CoreSVG coder (SDImageSVGCoder crashes on iOS 15 animated/complex SVGs)\n    // SDImageCodersManager.shared.addCoder(SDImageSVGCoder.shared)",
+        "disable SDImageSVGCoder registration",
+      ],
+    ],
+    "expo-image ImageModule.swift"
+  );
+
+  patchStrictFile(
+    path.join(expoImageIosDir, "ImageUtils.swift"),
+    "[paseo-ios15] guard against zero/non-finite dimensions",
+    [
+      [
+        `func idealSize(contentPixelSize: CGSize, containerSize: CGSize, scale: Double = 1.0, contentFit: ContentFit) -> CGSize {
+  switch contentFit {`,
+        `func idealSize(contentPixelSize: CGSize, containerSize: CGSize, scale: Double = 1.0, contentFit: ContentFit) -> CGSize {
+  // [paseo-ios15] guard against zero/non-finite dimensions to prevent NaN/CGContext crashes
+  guard contentPixelSize.width > 0, contentPixelSize.height > 0,
+        contentPixelSize.width.isFinite, contentPixelSize.height.isFinite,
+        containerSize.width > 0, containerSize.height > 0,
+        containerSize.width.isFinite, containerSize.height.isFinite else {
+    return .zero
+  }
+  switch contentFit {`,
+        "idealSize zero/non-finite guard",
+      ],
+    ],
+    "expo-image ImageUtils.swift"
+  );
+
+  patchStrictFile(
+    path.join(expoImageIosDir, "ImageView.swift"),
+    "[paseo-ios15] never pass zero/non-finite size to UIGraphicsImageRenderer",
+    [
+      [
+        `  private func processImage(_ image: UIImage?, idealSize: CGSize, scale: Double) -> UIImage? {
+    guard let image = image, !bounds.isEmpty else {
+      return nil
+    }`,
+        `  private func processImage(_ image: UIImage?, idealSize: CGSize, scale: Double) -> UIImage? {
+    guard let image = image, !bounds.isEmpty else {
+      return nil
+    }
+    // [paseo-ios15] never pass zero/non-finite size to UIGraphicsImageRenderer
+    guard idealSize.width > 0, idealSize.height > 0,
+          idealSize.width.isFinite, idealSize.height.isFinite else {
+      return nil
+    }`,
+        "processImage idealSize guard",
+      ],
+    ],
+    "expo-image ImageView.swift"
+  );
+
+  patchStrictFile(
+    path.join(expoImageIosDir, "ImageLoader.swift"),
+    "[paseo-ios15] single-shot continuation guard",
+    [
+      [
+        `    return try await withCheckedThrowingContinuation { continuation in
+      imageManager.loadImage(with: source.uri, context: context, progress: nil) { image, _, error, _, _, _ in
+        if let image {
+          continuation.resume(returning: image)
+        } else {
+          continuation.resume(throwing: ImageLoadingFailed().causedBy(error))
+        }
+      }
+    }`,
+        `    return try await withCheckedThrowingContinuation { continuation in
+      // [paseo-ios15] single-shot continuation guard
+      let lock = NSLock()
+      var resumed = false
+      imageManager.loadImage(with: source.uri, context: context, progress: nil) { image, _, error, _, finished, _ in
+        if !finished && image == nil && error == nil {
+          return
+        }
+        lock.lock()
+        let shouldResume = !resumed
+        if shouldResume {
+          resumed = true
+        }
+        lock.unlock()
+        guard shouldResume else {
+          return
+        }
+        if let image {
+          continuation.resume(returning: image)
+        } else {
+          continuation.resume(throwing: ImageLoadingFailed().causedBy(error))
+        }
+      }
+    }`,
+        "single-shot continuation guard",
+      ],
+    ],
+    "expo-image ImageLoader.swift"
+  );
+}
+
 if (stage === "pre-install") {
   patchPreInstallExpo54Hybrid();
 } else if (stage === "pre-prebuild") {
   verifyNoStaleExpo56Plus();
   verifyHybridRuntimeDeps();
+  patchExpoImageNativeSafety();
   patchAppConfig();
   patchCompactMobileUI();
   patchReactNativeMinIos();
