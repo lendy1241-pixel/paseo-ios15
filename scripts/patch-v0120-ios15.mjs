@@ -482,6 +482,43 @@ export function LaunchScreen(): null {
     }
   }
 
+  // 14a. v0.20.0+ gate: frame-codecs.ts only exists in the v0.20.0 hybrid source tree. v0.19.1 must
+  // keep its existing bootstrap and must not see any of the new startup-stall diagnostics code.
+  const hasV0200FrameCodecs = fs.existsSync(path.join(srcRoot, "runtime", "frame-codecs.ts"));
+  const v0200DiagBootstrap = hasV0200FrameCodecs
+    ? `
+const diagG: any = globalThis;
+// @ts-ignore - JS bootstrap: diagnostic ring buffer on globalThis
+globalThis.__paseoDiag = [];
+function pushDiag(kind: string, err: unknown): void {
+  let msg: string;
+  try {
+    if (err instanceof Error) {
+      msg = (err.name || "Error") + ": " + (err.message || "") + " | " + String(err.stack || "").split("\\n").slice(1, 5).join(" | ");
+    } else {
+      msg = typeof err === "string" ? err : JSON.stringify(err);
+    }
+  } catch {
+    msg = String(err);
+  }
+  diagG.__paseoDiag.push({ t: Date.now(), kind, msg: String(msg).slice(0, 600) });
+  if (diagG.__paseoDiag.length > 20) diagG.__paseoDiag.splice(0, diagG.__paseoDiag.length - 20);
+}
+try {
+  const hermes = diagG.HermesInternal;
+  if (hermes && typeof hermes.enablePromiseRejectionTracker === "function" && !diagG.__paseoRejectionTrackerInstalled) {
+    diagG.__paseoRejectionTrackerInstalled = true;
+    hermes.enablePromiseRejectionTracker({
+      allRejections: true,
+      onUnhandled: (_id: unknown, err: unknown) => { pushDiag("rejection", err); },
+      onHandled: (_id: unknown) => {},
+    });
+  }
+} catch {}
+`
+    : "";
+  const v0200DiagErrorLine = hasV0200FrameCodecs ? `      pushDiag("error", error);` : "";
+
   // 14. Replace packages/app/index.ts with a sequential require() bootstrap + splash failsafe + on-screen crash diagnostic.
   // Static ES imports in index.ts are hoisted by Babel above try/catch and hide boot exceptions behind SplashScreen.storyboard.
   const indexTsPath = path.join(appDir, "index.ts");
@@ -489,6 +526,7 @@ export function LaunchScreen(): null {
     const appVersionLabel = `v${JSON.parse(fs.readFileSync(path.join(appDir, "package.json"), "utf8")).version || "?"}`;
     const safeIndexTs = `/* Paseo ${appVersionLabel} x Expo 54 iOS 15.0 safe bootstrap + early diagnostic shield */
 const g = globalThis;
+${v0200DiagBootstrap}
 const bootStages = [];
 let bootMounted = false;
 let diagShown = false;
@@ -569,6 +607,7 @@ try {
         } catch {}
         return;
       }
+${v0200DiagErrorLine}
       try {
         if (typeof prevHandler === "function") prevHandler(error, isFatal);
       } catch {}
@@ -621,6 +660,15 @@ try {
 `;
     fs.writeFileSync(indexTsPath, safeIndexTs, "utf8");
     console.log("[hybrid] Replaced packages/app/index.ts with sequential boot + splash failsafe + diagnostic screen");
+  }
+
+  // 14b. Patch A + B2. Both are v0.20.0+ only (gated by the presence of frame-codecs.ts).
+  if (hasV0200FrameCodecs) {
+    patchDisableNativeFrameCodecs(srcRoot);
+    patchStartupStallDiagnostics(srcRoot);
+  } else {
+    console.log("[hybrid] skip disable native frame compression: packages/app/src/runtime/frame-codecs.ts not found (v0.19.1)");
+    console.log("[hybrid] skip startup stall diagnostics: packages/app/src/runtime/frame-codecs.ts not found (v0.19.1)");
   }
 
   // 15. RN 0.82+ "DOM Node APIs" are OFF in RN 0.81.5 (enableAccessToHostTreeInFabric=false), so native
@@ -791,6 +839,255 @@ function patchStrictFile(filePath, marker, edits, label) {
   }
   fs.writeFileSync(filePath, src, "utf8");
   console.log(`[hybrid] Applied ${label} (${edits.length} edit(s)) -> ${path.relative(repoDir, filePath)}`);
+}
+
+// v0.20.0+ only: disable the native deflate-raw frame codec on the Expo 54 hybrid build.
+// When the client does not advertise frame_codecs the upstream websocket server skips compression.
+function patchDisableNativeFrameCodecs(srcRoot) {
+  const filePath = path.join(srcRoot, "runtime", "frame-codecs.ts");
+  if (!fs.existsSync(filePath)) {
+    console.log("[hybrid] skip disable native frame compression: packages/app/src/runtime/frame-codecs.ts not found");
+    return;
+  }
+  patchStrictFile(
+    filePath,
+    "// [paseo-ios15] native deflate-raw frame codec disabled on Expo 54 hybrid (startup stall diagnosis)",
+    [
+      [
+        `import type { FrameCodec } from "@getpaseo/protocol/frame-transport";
+import { createNativeDeflateRawCodec } from "../../modules/paseo-compression";
+
+let cached: readonly FrameCodec[] | null = null;
+
+/** Native iOS/Android host codecs; empty when the native module is absent in the binary. */
+export function createAppFrameCodecs(): readonly FrameCodec[] {
+  if (cached !== null) return cached;
+  const deflate = createNativeDeflateRawCodec();
+  cached = deflate ? [deflate] : [];
+  return cached;
+}
+`,
+        `import type { FrameCodec } from "@getpaseo/protocol/frame-transport";
+
+// [paseo-ios15] native deflate-raw frame codec disabled on Expo 54 hybrid (startup stall diagnosis)
+/** Native host codecs are intentionally empty on the Expo 54 hybrid build. */
+export function createAppFrameCodecs(): readonly FrameCodec[] {
+  return [];
+}
+`,
+        "createAppFrameCodecs -> empty codec list",
+      ],
+    ],
+    "disable native frame compression"
+  );
+}
+
+const STARTUP_STALL_DIAGNOSTICS_SOURCE = `// [paseo-ios15] Startup stall diagnostics for the Expo 54 hybrid build (v0.20.0 R13).
+import React, { useEffect, useMemo, useState } from "react";
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { usePathname } from "expo-router";
+import {
+  useHostRegistryStatus,
+  useHostRuntimeConnectionStatuses,
+  useHosts,
+} from "@/runtime/host-runtime";
+import { useHasHydratedWorkspaces, useWorkspaceExists } from "@/stores/session-store-hooks";
+import {
+  useIsLastWorkspaceSelectionHydrated,
+  useLastWorkspaceSelection,
+} from "@/stores/navigation-active-workspace-store";
+
+type DiagEntry = { t: number; kind: string; msg: string };
+
+function safeJson(value: unknown): string {
+  try {
+    const out = JSON.stringify(value);
+    return out === undefined ? String(value) : out;
+  } catch {
+    return String(value);
+  }
+}
+
+/** Overlay shown only when the startup screen has been up for more than 12 seconds. */
+export function PaseoStartupStallDiagnostics() {
+  const pathname = usePathname();
+  const hosts = useHosts();
+  const hostServerIds = useMemo(() => hosts.map((host) => host.serverId), [hosts]);
+  const connectionStatuses = useHostRuntimeConnectionStatuses(hostServerIds);
+  const hostRegistryStatus = useHostRegistryStatus();
+  const lastSelection = useLastWorkspaceSelection();
+  const isLastSelectionHydrated = useIsLastWorkspaceSelectionHydrated();
+  const selectionServerId = lastSelection?.serverId ?? null;
+  const selectionWorkspaceId = lastSelection?.workspaceId ?? null;
+  const hasHydratedWorkspaces = useHasHydratedWorkspaces(selectionServerId);
+  const workspaceExists = useWorkspaceExists(selectionServerId, selectionWorkspaceId);
+
+  const [visible, setVisible] = useState(false);
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setVisible(true), 12000);
+    return () => clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!visible) return;
+    const timer = setInterval(() => setTick((value) => value + 1), 2000);
+    return () => clearInterval(timer);
+  }, [visible]);
+
+  if (!visible) return null;
+
+  const entries: DiagEntry[] = (globalThis as any).__paseoDiag ?? [];
+  const lines: string[] = [];
+  lines.push("refresh #" + tick + " @ " + Date.now());
+  lines.push("pathname: " + safeJson(pathname));
+  lines.push("hosts.count: " + hosts.length);
+  hosts.forEach((host, index) => {
+    lines.push(
+      "host[" + index + "].serverId: " + safeJson(host.serverId) +
+        " connectionStatus: " + safeJson(connectionStatuses.get(host.serverId) ?? "unknown"),
+    );
+  });
+  lines.push("hostRegistryStatus: " + safeJson(hostRegistryStatus));
+  lines.push("lastWorkspaceSelection: " + safeJson(lastSelection));
+  lines.push("isLastWorkspaceSelectionHydrated: " + safeJson(isLastSelectionHydrated));
+  lines.push("hasHydratedWorkspaces(" + safeJson(selectionServerId) + "): " + safeJson(hasHydratedWorkspaces));
+  lines.push(
+    "workspaceExists(" + safeJson(selectionServerId) + ", " + safeJson(selectionWorkspaceId) + "): " +
+      safeJson(workspaceExists),
+  );
+  const recent = entries.slice(-10);
+  lines.push("diag.count: " + entries.length);
+  for (const entry of recent) {
+    lines.push("diag " + safeJson(entry.t) + " [" + safeJson(entry.kind) + "] " + safeJson(entry.msg));
+  }
+
+  return (
+    <View style={styles.overlay} pointerEvents="box-none">
+      <View style={styles.panel}>
+        <View style={styles.header}>
+          <Text style={styles.title}>{"Paseo v0.20.0 R13 启动诊断（停留 >12s）"}</Text>
+          <Pressable onPress={() => setVisible(false)} style={styles.hideButton}>
+            <Text style={styles.hideText}>隐藏</Text>
+          </Pressable>
+        </View>
+        <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent}>
+          {lines.map((line, index) => (
+            <Text key={index} selectable style={styles.line}>
+              {line}
+            </Text>
+          ))}
+        </ScrollView>
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  overlay: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: "55%",
+    backgroundColor: "rgba(0, 0, 0, 0.82)",
+    paddingHorizontal: 8,
+    paddingBottom: 8,
+  },
+  panel: {
+    flex: 1,
+  },
+  header: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingVertical: 6,
+  },
+  title: {
+    color: "#FFFFFF",
+    fontSize: 11,
+    fontFamily: "Menlo",
+    flexShrink: 1,
+  },
+  hideButton: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 4,
+    backgroundColor: "rgba(255, 255, 255, 0.15)",
+  },
+  hideText: {
+    color: "#FFFFFF",
+    fontSize: 11,
+  },
+  scroll: {
+    maxHeight: "100%",
+  },
+  scrollContent: {
+    paddingBottom: 8,
+  },
+  line: {
+    color: "#EEEEEE",
+    fontSize: 10,
+    fontFamily: "Menlo",
+    lineHeight: 14,
+  },
+});
+`;
+
+// v0.20.0+ only: overlay the startup-stall diagnostics component on the splash screen.
+function patchStartupStallDiagnostics(srcRoot) {
+  const splashPath = path.join(srcRoot, "screens", "startup-splash-screen.tsx");
+  if (!fs.existsSync(splashPath)) {
+    console.log("[hybrid] skip startup stall diagnostics: packages/app/src/screens/startup-splash-screen.tsx not found");
+    return;
+  }
+  const diagPath = path.join(srcRoot, "diagnostics", "startup-stall.tsx");
+  if (!fs.existsSync(diagPath)) {
+    fs.mkdirSync(path.dirname(diagPath), { recursive: true });
+    fs.writeFileSync(diagPath, STARTUP_STALL_DIAGNOSTICS_SOURCE, "utf8");
+    console.log(`[hybrid] Applied startup stall diagnostics component -> ${path.relative(repoDir, diagPath)}`);
+  } else {
+    console.log(`[hybrid] Already applied startup stall diagnostics component -> ${path.relative(repoDir, diagPath)}`);
+  }
+  patchStrictFile(
+    splashPath,
+    "PaseoStartupStallDiagnostics",
+    [
+      [
+        `import { CODE_SURFACE_DATASET } from "@/styles/code-surface";`,
+        `import { CODE_SURFACE_DATASET } from "@/styles/code-surface";
+// [paseo-ios15] startup stall diagnostics overlay (v0.20.0 hybrid)
+import { PaseoStartupStallDiagnostics } from "@/diagnostics/startup-stall";`,
+        "diagnostics import",
+      ],
+      [
+        `        <View style={styles.logo}>
+          <LogoShimmer />
+        </View>
+      </TitlebarDragSurface>`,
+        `        <View style={styles.logo}>
+          <LogoShimmer />
+        </View>
+        <PaseoStartupStallDiagnostics />
+      </TitlebarDragSurface>`,
+        "splash overlay",
+      ],
+      [
+        `      </ScrollView>
+    </TitlebarDragSurface>
+  );
+}`,
+        `      </ScrollView>
+      <PaseoStartupStallDiagnostics />
+    </TitlebarDragSurface>
+  );
+}`,
+        "error-screen overlay",
+      ],
+    ],
+    "startup stall diagnostics overlay"
+  );
 }
 
 function patchSvgPreviewSupport(srcRoot) {
