@@ -804,10 +804,11 @@ function patchSvgPreviewSupport(srcRoot) {
   console.log(`[hybrid] Wrote SVG preview -> ${path.relative(repoDir, svgPreviewDest)}`);
 
   const builtinPath = path.join(srcRoot, "file-panels", "builtin.tsx");
-  patchStrictFile(
-    builtinPath,
-    "./svg-preview",
-    [
+  const builtinSrcV0200 = fs
+    .readFileSync(builtinPath, "utf8")
+    .replace(/\r\n/g, "\n")
+    .includes("import type { BuiltinFilePanelProps }");
+  const builtinEdits = [
       [
         'import { useCallback, useState } from "react";',
         'import { useCallback, useEffect, useState } from "react";',
@@ -887,20 +888,46 @@ function ImagePanel(props: PluginFilePanelProps) {
 }`,
         "SvgPreview + RasterImagePanel + ImagePanel dispatcher",
       ],
-    ],
+  ];
+  // v0.20.0 renamed the built-in panel prop type to BuiltinFilePanelProps. Keep the v0.19.1
+  // anchors literal and only retarget them when the new type is present, so both versions
+  // still require an exact single match (no patch is ever made skippable).
+  if (builtinSrcV0200) {
+    for (const edit of builtinEdits) {
+      edit[0] = edit[0].replace(/PluginFilePanelProps/g, "BuiltinFilePanelProps");
+      edit[1] = edit[1].replace(/PluginFilePanelProps/g, "BuiltinFilePanelProps");
+    }
+  }
+  patchStrictFile(
+    builtinPath,
+    "./svg-preview",
+    builtinEdits,
     "SVG preview panel + raster error fallback"
   );
 
   const zoomableImagePath = path.join(srcRoot, "components", "zoomable-viewport", "image.tsx");
-  patchStrictFile(
-    zoomableImagePath,
-    "[paseo-ios15] block native SVG rendering",
-    [
+  const zoomableSrc = fs.readFileSync(zoomableImagePath, "utf8").replace(/\r\n/g, "\n");
+  // v0.20.0 already imports Platform (Android contentFit fix). Keep the edit strict with an
+  // identity replacement so a correct single match is still required, rather than dropping it.
+  const platformAlreadyImported = /import\s*\{[^}]*\bPlatform\b[^}]*\}\s*from\s*"react-native"/.test(
+    zoomableSrc
+  );
+  const zoomableEdits = [
+      ...(platformAlreadyImported
+        ? [
+      [
+        'import { Platform, View, type StyleProp, type ViewStyle } from "react-native";',
+        'import { Platform, View, type StyleProp, type ViewStyle } from "react-native";',
+        "Platform import (already upstream in v0.20.0)",
+      ],
+        ]
+        : [
       [
         'import { View, type StyleProp, type ViewStyle } from "react-native";',
         'import { Platform, View, type StyleProp, type ViewStyle } from "react-native";',
         "Platform import",
       ],
+        ]),
       [
         "// Expo Image draws SVG as well as raster images; React Native's Image cannot draw SVG on native.\nconst ViewportImage = withUnistyles(Image);",
         `// Expo Image draws SVG as well as raster images; React Native's Image cannot draw SVG on native.
@@ -951,7 +978,11 @@ function isSvgUri(uri: string): boolean {
   if (blockedSvg || !resolvedSize) {`,
         "blockedSvg guard in render and deps",
       ],
-    ],
+  ];
+  patchStrictFile(
+    zoomableImagePath,
+    "[paseo-ios15] block native SVG rendering",
+    zoomableEdits,
     "ZoomableImage native SVG block"
   );
 }
@@ -989,6 +1020,17 @@ function patchDetailsSheetKeyboard(srcRoot) {
 }
 
 function patchHostPasswordPrompt(srcRoot) {
+  // v0.20.0+ ships an equivalent upstream fix: HostRefusalSheet (password field + inline
+  // wrong-password error), HostRefusalSheetHost mounted in app/_layout.tsx, HostRefusalAlert on
+  // both the agent-unavailable state and the host settings connection error, and
+  // useHostRefusalAction("enter_password") -> openHostRefusalSheet -> submitHostPassword ->
+  // HostRuntimeStore.setHostPassword(). Adding our R5 sheet on top would double up the UI.
+  if (fs.existsSync(path.join(srcRoot, "hosts", "host-refusal-sheet.tsx"))) {
+    console.log(
+      "[skip-upstream-fixed] host password prompt (R7/R11): upstream v0.20.0 HostRefusalSheet + HostRefusalAlert already provide password entry on the agent screen, host settings page and globally"
+    );
+    return;
+  }
   const runtimePath = path.join(srcRoot, "runtime", "host-runtime.ts");
   const runtimeSrc = fs.existsSync(runtimePath) ? fs.readFileSync(runtimePath, "utf8") : "";
   if (!runtimeSrc.includes("authFailureReason") || !runtimeSrc.includes("async setHostPassword(")) {
@@ -1620,12 +1662,27 @@ function patchCompactMobileUI() {
 
   // 7. Compact composer card inner spacing (minHeight 30->22, gap 12->4, vertical padding tighter)
   const composerInputFile = path.join(srcRoot, "composer", "input", "input.tsx");
-  replaceExact(
-    composerInputFile,
-    "const MIN_INPUT_HEIGHT_MOBILE = 30;",
-    "const MIN_INPUT_HEIGHT_MOBILE = 22;",
-    "MIN_INPUT_HEIGHT_MOBILE 30->22"
-  );
+  // v0.20.0 moved the native mobile minimum into the shared presentation capability
+  // (constants/presentation.ts -> composerMinInputHeight); v0.19.1 keeps the local constant.
+  const presentationFile = path.join(srcRoot, "constants", "presentation.ts");
+  if (
+    fs.existsSync(presentationFile) &&
+    fs.readFileSync(presentationFile, "utf8").includes("composerMinInputHeight: input.isWeb ? 46 : 30,")
+  ) {
+    replaceExact(
+      presentationFile,
+      "composerMinInputHeight: input.isWeb ? 46 : 30,",
+      "composerMinInputHeight: input.isWeb ? 46 : 22,",
+      "MIN_INPUT_HEIGHT_MOBILE 30->22 (v0.20.0 composerMinInputHeight)"
+    );
+  } else {
+    replaceExact(
+      composerInputFile,
+      "const MIN_INPUT_HEIGHT_MOBILE = 30;",
+      "const MIN_INPUT_HEIGHT_MOBILE = 22;",
+      "MIN_INPUT_HEIGHT_MOBILE 30->22"
+    );
+  }
   replaceOneOf(
     composerInputFile,
     [
