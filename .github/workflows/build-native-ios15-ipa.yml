@@ -79,6 +79,8 @@ jobs:
 
       - name: Build unsigned arm64 Release app (logs saved for debugging)
         working-directory: paseo-src/packages/app/ios
+        env:
+          NODE_OPTIONS: "--max-old-space-size=6144"
         run: |
           set -o pipefail
           WORKSPACE=$(ls -d *.xcworkspace | head -n 1)
