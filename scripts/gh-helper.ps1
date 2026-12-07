@@ -142,6 +142,7 @@ switch ($Action) {
             'scripts/hybrid-patches/react-native+0.81.5.patch',
             'scripts/hybrid-patches/host-password-prompt.tsx',
             'scripts/hybrid-patches/svg-preview.tsx',
+            'scripts/hybrid-patches/Paseo-push.entitlements',
             'scripts/hybrid-patches/icon-light-blue.png',
             'scripts/hybrid-patches/splash-icon-light-blue.png',
             'scripts/gh-helper.ps1',

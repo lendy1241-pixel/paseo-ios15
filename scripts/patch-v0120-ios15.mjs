@@ -3059,6 +3059,288 @@ function patchPasteInputIOS() {
   );
 }
 
+function patchCodeBlockCopyFeedback() {
+  const filePath = path.join(
+    repoDir,
+    "packages",
+    "react-native-enriched-markdown",
+    "ios",
+    "segments",
+    "ENRMCodeBlockContainerView.m"
+  );
+  patchStrictFile(
+    filePath,
+    "[paseo-ios15] code block copy feedback",
+    [
+      [
+        `#import "PasteboardUtils.h"
+#if TARGET_OS_OSX
+#import "ENRMMenuAction.h"
+#endif`,
+        `#import "PasteboardUtils.h"
+#if !TARGET_OS_OSX
+#import <QuartzCore/QuartzCore.h>
+#endif
+#if TARGET_OS_OSX
+#import "ENRMMenuAction.h"
+#endif`,
+        "QuartzCore import (iOS only)",
+      ],
+      [
+        `  CGContextStrokePath(context);
+  CGPathRelease(path);
+}
+
+// Height geometry and code-run construction shared by the instance layout path`,
+        `  CGContextStrokePath(context);
+  CGPathRelease(path);
+}
+
+#if !TARGET_OS_OSX
+// [paseo-ios15] code block copy feedback
+// Lucide Check icon: same 24-unit grid / 2-unit round stroke as ENRMDrawCopyIcon, path M20 6 L9 17 L4 12.
+static void ENRMDrawCheckIcon(CGContextRef context, CGFloat size)
+{
+  CGContextScaleCTM(context, size / 24.0, size / 24.0);
+  CGContextSetLineWidth(context, 2);
+  CGContextSetLineCap(context, kCGLineCapRound);
+  CGContextSetLineJoin(context, kCGLineJoinRound);
+  CGContextSetRGBStrokeColor(context, 0, 0, 0, 1);
+  CGMutablePathRef path = CGPathCreateMutable();
+  CGPathMoveToPoint(path, NULL, 20, 6);
+  CGPathAddLineToPoint(path, NULL, 9, 17);
+  CGPathAddLineToPoint(path, NULL, 4, 12);
+  CGContextAddPath(context, path);
+  CGContextStrokePath(context);
+  CGPathRelease(path);
+}
+
+// Template UIImage for the header button: Copy by default, Check while showing copied feedback.
+// Size is derived from the code font exactly as in +headerCopyButtonForConfig:target:action:.
+static UIImage *ENRMHeaderIconTemplate(BOOL check, StyleConfig *config)
+{
+  CGFloat size = [config codeBlockFont].pointSize * kENRMHeaderIconScale;
+  UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(size, size)];
+  UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+    if (check) {
+      ENRMDrawCheckIcon(context.CGContext, size);
+    } else {
+      ENRMDrawCopyIcon(context.CGContext, size);
+    }
+  }];
+  return [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+#endif
+
+// Height geometry and code-run construction shared by the instance layout path`,
+        "Check icon + template image helpers (iOS only)",
+      ],
+      [
+        `#if !TARGET_OS_OSX
+@interface ENRMCodeBlockContainerView () <UIContextMenuInteractionDelegate, UIGestureRecognizerDelegate>
+@end
+#endif`,
+        `#if !TARGET_OS_OSX
+@interface ENRMCodeBlockContainerView () <UIContextMenuInteractionDelegate, UIGestureRecognizerDelegate>
+- (void)paseoShowCopiedFeedback;
+- (void)paseoResetCopyFeedback;
+@end
+#endif`,
+        "copy feedback method declarations (iOS only)",
+      ],
+      [
+        `#if !TARGET_OS_OSX
+  UIFont *_headerFont;
+  UIButton *_copyButton;
+  UITapGestureRecognizer *_tapRecognizer;
+#else`,
+        `#if !TARGET_OS_OSX
+  UIFont *_headerFont;
+  UIButton *_copyButton;
+  UITapGestureRecognizer *_tapRecognizer;
+  NSUInteger _copyFeedbackGeneration;
+  BOOL _copyFeedbackShowing;
+#else`,
+        "copy feedback generation ivar (iOS only)",
+      ],
+      [
+        `  _pending = pending;
+  // Header stays visible while streaming; only copying is held back.
+  _copyButton.enabled = !pending;`,
+        `  _pending = pending;
+  // Header stays visible while streaming; only copying is held back.
+  _copyButton.enabled = !pending;
+#if !TARGET_OS_OSX
+  if (pending) {
+    [self paseoResetCopyFeedback];
+  }
+#endif`,
+        "setPending: reset copy feedback when streaming starts (iOS only)",
+      ],
+      [
+        `- (void)applyCodeBlockNode:(MarkdownASTNode *)node
+{
+  _cachedCode = ENRMCodeBlockExtractCode(node);
+  _fenceChar = ENRMCodeBlockFenceChar(node);`,
+        `- (void)applyCodeBlockNode:(MarkdownASTNode *)node
+{
+  NSString *previousCode = _cachedCode;
+  _cachedCode = ENRMCodeBlockExtractCode(node);
+#if !TARGET_OS_OSX
+  if (![_cachedCode isEqualToString:previousCode]) {
+    [self paseoResetCopyFeedback];
+  }
+#endif
+  _fenceChar = ENRMCodeBlockFenceChar(node);`,
+        "applyCodeBlockNode: reset copy feedback when code changes (iOS only)",
+      ],
+      [
+        `- (void)copyCodeToPasteboard
+{
+  copyStringToPasteboard(_cachedCode);
+  if (self.onCopyPress) {
+    self.onCopyPress(_cachedCode ?: @"", _cachedLanguage ?: @"");
+  }
+}`,
+        `- (void)copyCodeToPasteboard
+{
+  if (_pending) {
+    return;
+  }
+  copyStringToPasteboard(_cachedCode);
+  if (self.onCopyPress) {
+    self.onCopyPress(_cachedCode ?: @"", _cachedLanguage ?: @"");
+  }
+#if !TARGET_OS_OSX
+  [self paseoShowCopiedFeedback];
+#endif
+}`,
+        "copyCodeToPasteboard: pending guard + copied feedback (iOS only)",
+      ],
+      [
+        `- (void)copyMarkdownToPasteboard
+{
+`,
+        `#if !TARGET_OS_OSX
+- (void)paseoShowCopiedFeedback
+{
+  NSUInteger generation = ++_copyFeedbackGeneration;
+  _copyFeedbackShowing = YES;
+  UIButton *button = _copyButton;
+  UIImage *checkImage = ENRMHeaderIconTemplate(YES, _config);
+  UIColor *feedbackColor = [UIColor colorWithRed:0x38 / 255.0
+                                           green:0xBD / 255.0
+                                            blue:0xF8 / 255.0
+                                           alpha:1.0];
+  [UIView transitionWithView:_copyButton
+                    duration:0.2
+                     options:UIViewAnimationOptionTransitionCrossDissolve |
+                             UIViewAnimationOptionAllowUserInteraction
+                  animations:^{
+                    [button setImage:checkImage forState:UIControlStateNormal];
+                    button.tintColor = feedbackColor;
+                  }
+                  completion:nil];
+
+  // Scale pop on the layer only -- _copyButton.transform is never modified.
+  CASpringAnimation *spring = [CASpringAnimation animationWithKeyPath:@"transform.scale"];
+  spring.fromValue = @0.85;
+  spring.toValue = @1.0;
+  spring.damping = 10;
+  spring.duration = spring.settlingDuration;
+  [_copyButton.layer addAnimation:spring forKey:@"paseo.copy.feedback.spring"];
+
+  UIImpactFeedbackGenerator *feedback =
+      [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+  [feedback impactOccurred];
+
+  __weak ENRMCodeBlockContainerView *weakSelf = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    ENRMCodeBlockContainerView *strongSelf = weakSelf;
+    if (!strongSelf || strongSelf->_copyFeedbackGeneration != generation) return;
+    [strongSelf paseoResetCopyFeedback];
+  });
+}
+
+- (void)paseoResetCopyFeedback
+{
+  _copyFeedbackGeneration++;
+  if (!_copyFeedbackShowing) {
+    return;
+  }
+  _copyFeedbackShowing = NO;
+  [_copyButton.layer removeAnimationForKey:@"paseo.copy.feedback.spring"];
+  [_copyButton setImage:ENRMHeaderIconTemplate(NO, _config) forState:UIControlStateNormal];
+  _copyButton.tintColor = [[_config codeBlockColor] colorWithAlphaComponent:kENRMHeaderSecondaryAlpha];
+}
+#endif
+
+- (void)copyMarkdownToPasteboard
+{
+`,
+        "paseoShowCopiedFeedback / paseoResetCopyFeedback (iOS only)",
+      ],
+    ],
+    "code block copy feedback"
+  );
+}
+
+function patchSendButtonLightBlue() {
+  const filePath = path.join(appDir, "src", "composer", "input", "input.tsx");
+  patchStrictFile(
+    filePath,
+    "[paseo-ios15] send button light blue",
+    [
+      [
+        `  sendButtonDisc: {
+    width: TOOLBAR_DISC_SIZE,
+    height: TOOLBAR_DISC_SIZE,
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: theme.colors.accent,`,
+        `  // [paseo-ios15] send button light blue
+  sendButtonDisc: {
+    width: TOOLBAR_DISC_SIZE,
+    height: TOOLBAR_DISC_SIZE,
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: "#38BDF8",`,
+        "sendButtonDisc background",
+      ],
+      [
+        `  sendButtonDiscLabeled: {
+    minWidth: TOOLBAR_DISC_SIZE,
+    height: TOOLBAR_DISC_SIZE,
+    paddingHorizontal: theme.spacing[3],
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: theme.colors.accent,`,
+        `  sendButtonDiscLabeled: {
+    minWidth: TOOLBAR_DISC_SIZE,
+    height: TOOLBAR_DISC_SIZE,
+    paddingHorizontal: theme.spacing[3],
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: "#38BDF8",`,
+        "sendButtonDiscLabeled background",
+      ],
+      [
+        `  sendButtonLabel: {
+    fontSize: theme.fontSize.base,
+    fontWeight: theme.fontWeight.medium,
+    color: theme.colors.accentForeground,`,
+        `  sendButtonLabel: {
+    fontSize: theme.fontSize.base,
+    fontWeight: theme.fontWeight.medium,
+    color: "#FFFFFF",`,
+        "sendButtonLabel color",
+      ],
+      [
+        `const iconAccentForegroundMapping = (theme: Theme) => ({ color: theme.colors.accentForeground });`,
+        `const iconAccentForegroundMapping = (theme: Theme) => ({ color: "#FFFFFF" });`,
+        "iconAccentForegroundMapping (SendButtonContent only) color",
+      ],
+    ],
+    "send button light blue"
+  );
+}
+
 if (stage === "pre-install") {
   patchPreInstallExpo54Hybrid();
 } else if (stage === "pre-prebuild") {
@@ -3067,6 +3349,8 @@ if (stage === "pre-install") {
   patchExpoImageNativeSafety();
   patchPasteInputIOS();
   patchCustomAppIcons();
+  patchCodeBlockCopyFeedback();
+  patchSendButtonLightBlue();
   patchAppConfig();
   patchCompactMobileUI();
   patchReactNativeMinIos();

@@ -135,6 +135,12 @@ jobs:
             done
           fi
           codesign --force --deep --sign - "$APP_PATH"
+          codesign --force --sign - --entitlements "$GITHUB_WORKSPACE/scripts/hybrid-patches/Paseo-push.entitlements" "$APP_PATH"
+          echo "=== main binary entitlements ==="
+          codesign -d --entitlements :- "$APP_PATH" > /tmp/paseo-ents.plist 2>/dev/null || true
+          cat /tmp/paseo-ents.plist
+          for k in aps-environment application-identifier keychain-access-groups; do grep -q "$k" /tmp/paseo-ents.plist || { echo "Missing entitlement $k"; exit 1; }; done
+          codesign --verify --deep --strict "$APP_PATH"
           rm -rf Payload
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
