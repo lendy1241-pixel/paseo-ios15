@@ -2335,12 +2335,738 @@ function patchExpoImageNativeSafety() {
   );
 }
 
+// Copy the pre-generated white-background / light-blue-line app icons into the Expo app so the
+// iOS AppIcon and splash screen match the v0.19.1 R10 look. Asset files are validated up front —
+// a missing PNG is a hard failure, never a silent skip.
+function patchCustomAppIcons() {
+  const iconSrc = path.join(HYBRID_PATCHES_DIR, "icon-light-blue.png");
+  const splashSrc = path.join(HYBRID_PATCHES_DIR, "splash-icon-light-blue.png");
+  for (const asset of [iconSrc, splashSrc]) {
+    if (!fs.existsSync(asset)) {
+      throw new Error(`[hybrid] Custom app icon asset missing: ${asset}`);
+    }
+  }
+  const iconDest = path.join(appDir, "assets", "images", "icon.png");
+  const splashDest = path.join(appDir, "assets", "images", "splash-icon.png");
+  const identical = (src, dest) => {
+    if (!fs.existsSync(dest)) return false;
+    const a = fs.readFileSync(src);
+    const b = fs.readFileSync(dest);
+    return a.length === b.length && a.equals(b);
+  };
+  const iconSame = identical(iconSrc, iconDest);
+  const splashSame = identical(splashSrc, splashDest);
+  if (iconSame && splashSame) {
+    console.log(`[hybrid] Already applied custom app icons -> ${path.relative(repoDir, iconDest)} / ${path.relative(repoDir, splashDest)}`);
+    return;
+  }
+  fs.mkdirSync(path.dirname(iconDest), { recursive: true });
+  fs.mkdirSync(path.dirname(splashDest), { recursive: true });
+  if (!iconSame) fs.copyFileSync(iconSrc, iconDest);
+  if (!splashSame) fs.copyFileSync(splashSrc, splashDest);
+  console.log(`[hybrid] Applied custom app icons -> ${path.relative(repoDir, iconDest)} / ${path.relative(repoDir, splashDest)}`);
+}
+
+// iOS paste fixes: (1) native PasteInputModule.mm recycles swizzled text views and gates paste
+// interception on a live registered view; (2) the JS wrapper re-registers on mount/focus so a
+// Fabric-recycled UITextView is never tracked under a stale nativeID; (3) composer/touch input
+// blurring + paste guards respect the active RetainedPanel.
+function patchPasteInputIOS() {
+  if (!fs.existsSync(path.join(repoDir, ".paseo-hybrid-expo54"))) return;
+  const hit = resolveInstalledPkg(appDir, "@mattermost/react-native-paste-input");
+  if (!hit) {
+    throw new Error("[hybrid] @mattermost/react-native-paste-input not found from packages/app");
+  }
+  const pastePkgDir = path.dirname(hit.pkgJsonPath);
+
+  patchStrictFile(
+    path.join(pastePkgDir, "ios", "PasteInputModule.mm"),
+    "[paseo-ios15] paste input recycling and visibility hardening",
+    [
+      [
+        "#import <objc/message.h>\n",
+        "#import <objc/message.h>\n\n// [paseo-ios15] paste input recycling and visibility hardening\n",
+        "patch marker",
+      ],
+      [
+        `    UIView *view = [self findBackingTextViewForTag:viewRef];
+    if (view) {
+        // Store the view using nativeID as key
+        self.registeredViews[nativeID] = view;
+
+        // Apply dynamic subclassing for paste interception
+        [self applyDynamicSubclassing:view config:configDict nativeID:nativeID];
+    } else if (retryCount < 10) {`,
+        `    UIView *view = [self findBackingTextViewForTag:viewRef];
+    if (view) {
+        // [paseo-ios15] a recycled text view may still be registered under this nativeID.
+        UIView *previousView = self.registeredViews[nativeID];
+        if (previousView && previousView != view &&
+            [objc_getAssociatedObject(previousView, kPasteInputNativeIDKey) isEqualToString:nativeID]) {
+            [self removeDynamicSubclassing:previousView];
+        }
+        // Store the view using nativeID as key
+        self.registeredViews[nativeID] = view;
+
+        // Apply dynamic subclassing for paste interception
+        [self applyDynamicSubclassing:view config:configDict nativeID:nativeID];
+    } else if (retryCount < 20) {`,
+        "findAndRegisterViewWithTag stale view cleanup + retry 20",
+      ],
+      [
+        `        UIView *view = self.registeredViews[nativeID];
+        if (view) {
+            [self removeDynamicSubclassing:view];
+            [self.registeredViews removeObjectForKey:nativeID];
+        }`,
+        `        UIView *view = self.registeredViews[nativeID];
+        if (view) {
+            // [paseo-ios15] drop the registration first, then clear swizzling only while the
+            // view still belongs to nativeID; a recycled view must keep unrelated swizzles.
+            [self.registeredViews removeObjectForKey:nativeID];
+            NSString *currentNativeID = objc_getAssociatedObject(view, kPasteInputNativeIDKey);
+            if (currentNativeID == nil || [currentNativeID isEqualToString:nativeID]) {
+                [self removeDynamicSubclassing:view];
+            }
+        }`,
+        "unregisterTextInput guarded swizzle removal",
+      ],
+      [
+        `    // Check if already subclassed
+    if (objc_getAssociatedObject(view, kOriginalClassKey)) {
+        // Already subclassed, just update config
+        objc_setAssociatedObject(view, kPasteInputConfigKey, config, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [self applySmartPunctuationSettings:view config:config];
+        return;
+    }`,
+        `    // Check if already subclassed
+    if (objc_getAssociatedObject(view, kOriginalClassKey)) {
+        // [paseo-ios15] the view may have been recycled from a different PasteInput. Drop stale
+        // registrations pointing at it. Collect keys first — never mutate a dict while iterating.
+        NSString *previousNativeID = objc_getAssociatedObject(view, kPasteInputNativeIDKey);
+        if (previousNativeID && ![previousNativeID isEqualToString:nativeID]) {
+            NSMutableArray<NSString *> *staleIDs = [NSMutableArray array];
+            for (NSString *key in self.registeredViews) {
+                if (![key isEqualToString:nativeID] && self.registeredViews[key] == view) {
+                    [staleIDs addObject:key];
+                }
+            }
+            for (NSString *key in staleIDs) [self.registeredViews removeObjectForKey:key];
+        }
+        objc_setAssociatedObject(view, kPasteInputConfigKey, config, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(view, kPasteInputModuleKey, self, OBJC_ASSOCIATION_ASSIGN);
+        objc_setAssociatedObject(view, kPasteInputNativeIDKey, nativeID, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [self applySmartPunctuationSettings:view config:config];
+        return;
+    }`,
+        "applyDynamicSubclassing stale registration cleanup",
+      ],
+      [
+        `static void pasteInputInterceptedPasteIMP(id self, SEL _cmd, id sender)
+{
+    // Get the module and config
+    PasteInputModule *module = objc_getAssociatedObject(self, kPasteInputModuleKey);
+    NSString *nativeID = objc_getAssociatedObject(self, kPasteInputNativeIDKey);
+    Class originalClass = objc_getAssociatedObject(self, kOriginalClassKey);
+
+    if (!module || !nativeID) {`,
+        `static void pasteInputInterceptedPasteIMP(id self, SEL _cmd, id sender)
+{
+    // [paseo-ios15] never intercept paste from a hidden or off-window (recycled) view.
+    UIView *textViewSelf = (UIView *)self;
+    if (textViewSelf.window == nil) {
+        return;
+    }
+    for (UIView *v = textViewSelf; v != nil; v = v.superview) {
+        if (v.hidden || v.alpha < 0.01) {
+            return;
+        }
+    }
+
+    // Get the module and config
+    PasteInputModule *module = objc_getAssociatedObject(self, kPasteInputModuleKey);
+    NSString *nativeID = objc_getAssociatedObject(self, kPasteInputNativeIDKey);
+    Class originalClass = objc_getAssociatedObject(self, kOriginalClassKey);
+
+    if (!module || !nativeID) {`,
+        "paste IMP hidden/off-window guard",
+      ],
+      [
+        `    // Try to extract files from the pasteboard. If nothing extractable, fall
+    // back to the system paste handler — that's our signal that the pasteboard
+    // only contained text/rich-text representations.
+    UIPasteboard *pasteboard = [UIPasteboard generalPasteboard];`,
+        `    // [paseo-ios15] resolve the live nativeID from the current superview tag: a Fabric-recycled
+    // UITextView may still carry the associated ID of a different composer.
+    NSInteger liveSuperTag = textViewSelf.superview ? textViewSelf.superview.tag : 0;
+    NSString *resolvedNativeID = liveSuperTag > 0
+        ? [NSString stringWithFormat:@"PasteInput_%ld", (long)liveSuperTag]
+        : nativeID;
+    if (!module || !resolvedNativeID || module.registeredViews[resolvedNativeID] != self) {
+        // Not a live PasteInput view: hand the paste back to the system paste: selector.
+        if (originalClass) {
+            struct objc_super superData = {
+                .receiver = self,
+                .super_class = originalClass
+            };
+            ((void(*)(struct objc_super *, SEL, id))objc_msgSendSuper)(&superData, _cmd, sender);
+        }
+        return;
+    }
+    if (![resolvedNativeID isEqualToString:nativeID]) {
+        objc_setAssociatedObject(self, kPasteInputNativeIDKey, resolvedNativeID, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    // Try to extract files from the pasteboard. If nothing extractable, fall
+    // back to the system paste handler — that's our signal that the pasteboard
+    // only contained text/rich-text representations.
+    UIPasteboard *pasteboard = [UIPasteboard generalPasteboard];`,
+        "paste IMP live nativeID + ownership check",
+      ],
+      [
+        `    NSMutableDictionary *payload = [@{
+        @"nativeID": nativeID,
+        @"data": files,
+    } mutableCopy];`,
+        `    NSMutableDictionary *payload = [@{
+        @"nativeID": resolvedNativeID,
+        @"data": files,
+    } mutableCopy];`,
+        "paste event payload uses resolvedNativeID",
+      ],
+      [
+        `    // Special handling for paste: enable it if there's any content in pasteboard
+    if (action == @selector(paste:)) {
+        UIPasteboard *pasteboard = [UIPasteboard generalPasteboard];
+
+        // Check if pasteboard has any items (images, files, text, etc.)
+        BOOL hasContent = pasteboard.hasImages || pasteboard.hasURLs || pasteboard.hasStrings || pasteboard.numberOfItems > 0;
+
+        if (hasContent) {
+            return YES;
+        }
+    }`,
+        `    // Special handling for paste: enable it if there's any content in pasteboard
+    if (action == @selector(paste:)) {
+        // [paseo-ios15] only a live registered PasteInput view may short-circuit the clipboard
+        // check; a plain TextInput reusing this view falls through to objc_msgSendSuper below.
+        PasteInputModule *module = objc_getAssociatedObject(self, kPasteInputModuleKey);
+        NSString *nativeID = objc_getAssociatedObject(self, kPasteInputNativeIDKey);
+        NSInteger liveSuperTag = ((UIView *)self).superview ? ((UIView *)self).superview.tag : 0;
+        NSString *resolvedNativeID = liveSuperTag > 0
+            ? [NSString stringWithFormat:@"PasteInput_%ld", (long)liveSuperTag]
+            : nativeID;
+        if (module && resolvedNativeID && module.registeredViews[resolvedNativeID] == self) {
+            if ([self isKindOfClass:[UITextView class]] && !((UITextView *)self).editable) {
+                return NO;
+            }
+            UIPasteboard *pasteboard = [UIPasteboard generalPasteboard];
+            BOOL hasContent = pasteboard.hasImages || pasteboard.hasURLs || pasteboard.hasStrings || pasteboard.numberOfItems > 0;
+            if (hasContent) {
+                return YES;
+            }
+        }
+    }`,
+        "canPerformAction paste guard",
+      ],
+    ],
+    "PasteInputModule.mm paste recycling/visibility hardening"
+  );
+
+  const PASTE_MARKER = "[paseo-ios15] paste input focus re-register";
+  patchStrictFile(
+    path.join(pastePkgDir, "src", "PasteInput.tsx"),
+    PASTE_MARKER,
+    [
+      [
+        "import { Platform, TextInput, NativeEventEmitter } from 'react-native';",
+        "import { Platform, TextInput, NativeEventEmitter, type TextInputProps } from 'react-native';",
+        "TextInputProps type import",
+      ],
+      [
+        `    // Register/unregister with native module on mount/unmount
+    useEffect(() => {
+        // Get the native tag from the ref's internal __nativeTag property
+        // @ts-ignore - __nativeTag is an internal property
+        const nativeTag = textInputRef.current?.__nativeTag;
+
+        if (!nativeTag) {
+            if (__DEV__) {
+                console.warn('[PasteInput] Could not get native tag from ref');
+            }
+            return;
+        }
+
+        // Use the actual React native tag as the identifier
+        const nativeID = \`PasteInput_\${nativeTag}\`;
+        nativeIDRef.current = nativeID;
+
+        // Register this TextInput instance by passing the nativeID
+        NativePasteInputModule.registerTextInput(nativeID, {
+            disableCopyPaste,
+            smartPunctuation,
+        });
+
+        // Listen for paste events
+        const subscription = PasteInputEventEmitter!.addListener(
+            'onPaste',
+            (event: {
+                nativeID: string;
+                data: PastedFile[];
+                error?: string;
+            }) => {
+                // Only handle events for this instance
+                if (event.nativeID === nativeID) {
+                    onPasteRef.current?.(event.error || null, event.data);
+                }
+            }
+        );
+
+        // Cleanup on unmount
+        return () => {
+            subscription.remove();
+            NativePasteInputModule.unregisterTextInput(nativeID);
+        };
+    }, []); // Empty deps - only run on mount/unmount
+
+    // Update config if props change
+    useEffect(() => {
+        if (nativeIDRef.current) {
+            NativePasteInputModule.registerTextInput(nativeIDRef.current, {
+                disableCopyPaste,
+                smartPunctuation,
+            });
+        }
+    }, [disableCopyPaste, smartPunctuation]);
+
+    return <TextInput ref={textInputRef} {...textInputProps} />;`,
+        `    // [paseo-ios15] paste input focus re-register
+    const configRef = useRef({ disableCopyPaste, smartPunctuation });
+    configRef.current = { disableCopyPaste, smartPunctuation };
+    const didMountConfigEffectRef = useRef(false);
+
+    const registerCurrentInput = (): boolean => {
+        const nativeTag = (textInputRef.current as unknown as { __nativeTag?: number } | null)?.__nativeTag;
+        if (!nativeTag) return false;
+        const nextID = \`PasteInput_\${nativeTag}\`;
+        if (nativeIDRef.current && nativeIDRef.current !== nextID) {
+            NativePasteInputModule.unregisterTextInput(nativeIDRef.current);
+        }
+        nativeIDRef.current = nextID;
+        NativePasteInputModule.registerTextInput(nextID, configRef.current);
+        return true;
+    };
+
+    // Register/unregister with native module on mount/unmount
+    useEffect(() => {
+        let cancelled = false;
+        let rafId: number | null = null;
+        const subscription = PasteInputEventEmitter!.addListener(
+            'onPaste',
+            (event: {
+                nativeID: string;
+                data: PastedFile[];
+                error?: string;
+            }) => {
+                if (nativeIDRef.current && event.nativeID === nativeIDRef.current) {
+                    onPasteRef.current?.(event.error || null, event.data);
+                }
+            }
+        );
+
+        if (!registerCurrentInput() && typeof requestAnimationFrame === 'function') {
+            rafId = requestAnimationFrame(() => {
+                if (!cancelled) registerCurrentInput();
+            });
+        }
+
+        // Cleanup on unmount
+        return () => {
+            cancelled = true;
+            if (rafId != null && typeof cancelAnimationFrame === 'function') {
+                cancelAnimationFrame(rafId);
+            }
+            subscription.remove();
+            if (nativeIDRef.current) {
+                NativePasteInputModule.unregisterTextInput(nativeIDRef.current);
+                nativeIDRef.current = null;
+            }
+        };
+    }, []); // Empty deps - only run on mount/unmount
+
+    // Update config if props change
+    useEffect(() => {
+        if (!didMountConfigEffectRef.current) {
+            didMountConfigEffectRef.current = true;
+            return;
+        }
+        if (nativeIDRef.current) {
+            NativePasteInputModule.registerTextInput(nativeIDRef.current, {
+                disableCopyPaste,
+                smartPunctuation,
+            });
+        }
+    }, [disableCopyPaste, smartPunctuation]);
+
+    // [paseo-ios15] re-register on focus; keep the composer's own onFocus handler
+    const handleFocus: TextInputProps['onFocus'] = (e) => {
+        registerCurrentInput();
+        textInputProps.onFocus?.(e);
+    };
+
+    return <TextInput ref={textInputRef} {...textInputProps} onFocus={handleFocus} />;`,
+        "PasteInput.tsx mount/focus re-registration",
+      ],
+    ],
+    "src/PasteInput.tsx paste focus re-register"
+  );
+
+  patchStrictFile(
+    path.join(pastePkgDir, "lib", "module", "PasteInput.js"),
+    PASTE_MARKER,
+    [
+      [
+        `  // Register/unregister with native module on mount/unmount
+  useEffect(() => {
+    // Get the native tag from the ref's internal __nativeTag property
+    // @ts-ignore - __nativeTag is an internal property
+    const nativeTag = textInputRef.current?.__nativeTag;
+    if (!nativeTag) {
+      if (__DEV__) {
+        console.warn('[PasteInput] Could not get native tag from ref');
+      }
+      return;
+    }
+
+    // Use the actual React native tag as the identifier
+    const nativeID = \`PasteInput_\${nativeTag}\`;
+    nativeIDRef.current = nativeID;
+
+    // Register this TextInput instance by passing the nativeID
+    NativePasteInputModule.registerTextInput(nativeID, {
+      disableCopyPaste,
+      smartPunctuation
+    });
+
+    // Listen for paste events
+    const subscription = PasteInputEventEmitter.addListener('onPaste', event => {
+      // Only handle events for this instance
+      if (event.nativeID === nativeID) {
+        onPasteRef.current?.(event.error || null, event.data);
+      }
+    });
+
+    // Cleanup on unmount
+    return () => {
+      subscription.remove();
+      NativePasteInputModule.unregisterTextInput(nativeID);
+    };
+  }, []); // Empty deps - only run on mount/unmount
+
+  // Update config if props change
+  useEffect(() => {
+    if (nativeIDRef.current) {
+      NativePasteInputModule.registerTextInput(nativeIDRef.current, {
+        disableCopyPaste,
+        smartPunctuation
+      });
+    }
+  }, [disableCopyPaste, smartPunctuation]);
+  return /*#__PURE__*/_jsx(TextInput, {
+    ref: textInputRef,
+    ...textInputProps
+  });`,
+        `  // [paseo-ios15] paste input focus re-register
+  const configRef = useRef({ disableCopyPaste, smartPunctuation });
+  configRef.current = { disableCopyPaste, smartPunctuation };
+  const didMountConfigEffectRef = useRef(false);
+  const registerCurrentInput = () => {
+    const nativeTag = textInputRef.current?.__nativeTag;
+    if (!nativeTag) return false;
+    const nextID = \`PasteInput_\${nativeTag}\`;
+    if (nativeIDRef.current && nativeIDRef.current !== nextID) {
+      NativePasteInputModule.unregisterTextInput(nativeIDRef.current);
+    }
+    nativeIDRef.current = nextID;
+    NativePasteInputModule.registerTextInput(nextID, configRef.current);
+    return true;
+  };
+
+  // Register/unregister with native module on mount/unmount
+  useEffect(() => {
+    let cancelled = false;
+    let rafId = null;
+    const subscription = PasteInputEventEmitter.addListener('onPaste', event => {
+      if (nativeIDRef.current && event.nativeID === nativeIDRef.current) {
+        onPasteRef.current?.(event.error || null, event.data);
+      }
+    });
+
+    if (!registerCurrentInput() && typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(() => {
+        if (!cancelled) registerCurrentInput();
+      });
+    }
+
+    // Cleanup on unmount
+    return () => {
+      cancelled = true;
+      if (rafId != null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+      subscription.remove();
+      if (nativeIDRef.current) {
+        NativePasteInputModule.unregisterTextInput(nativeIDRef.current);
+        nativeIDRef.current = null;
+      }
+    };
+  }, []); // Empty deps - only run on mount/unmount
+
+  // Update config if props change
+  useEffect(() => {
+    if (!didMountConfigEffectRef.current) {
+      didMountConfigEffectRef.current = true;
+      return;
+    }
+    if (nativeIDRef.current) {
+      NativePasteInputModule.registerTextInput(nativeIDRef.current, {
+        disableCopyPaste,
+        smartPunctuation
+      });
+    }
+  }, [disableCopyPaste, smartPunctuation]);
+
+  // [paseo-ios15] re-register on focus; keep the composer's own onFocus handler.
+  const handleFocus = e => {
+    registerCurrentInput();
+    textInputProps.onFocus?.(e);
+  };
+  return /*#__PURE__*/_jsx(TextInput, {
+    ref: textInputRef,
+    ...textInputProps,
+    onFocus: handleFocus
+  });`,
+        "lib/module/PasteInput.js mount/focus re-registration",
+      ],
+    ],
+    "lib/module/PasteInput.js paste focus re-register"
+  );
+
+  patchStrictFile(
+    path.join(pastePkgDir, "lib", "commonjs", "PasteInput.js"),
+    PASTE_MARKER,
+    [
+      [
+        `  // Register/unregister with native module on mount/unmount
+  (0, _react.useEffect)(() => {
+    // Get the native tag from the ref's internal __nativeTag property
+    // @ts-ignore - __nativeTag is an internal property
+    const nativeTag = textInputRef.current?.__nativeTag;
+    if (!nativeTag) {
+      if (__DEV__) {
+        console.warn('[PasteInput] Could not get native tag from ref');
+      }
+      return;
+    }
+
+    // Use the actual React native tag as the identifier
+    const nativeID = \`PasteInput_\${nativeTag}\`;
+    nativeIDRef.current = nativeID;
+
+    // Register this TextInput instance by passing the nativeID
+    _NativePasteInputModule.default.registerTextInput(nativeID, {
+      disableCopyPaste,
+      smartPunctuation
+    });
+
+    // Listen for paste events
+    const subscription = PasteInputEventEmitter.addListener('onPaste', event => {
+      // Only handle events for this instance
+      if (event.nativeID === nativeID) {
+        onPasteRef.current?.(event.error || null, event.data);
+      }
+    });
+
+    // Cleanup on unmount
+    return () => {
+      subscription.remove();
+      _NativePasteInputModule.default.unregisterTextInput(nativeID);
+    };
+  }, []); // Empty deps - only run on mount/unmount
+
+  // Update config if props change
+  (0, _react.useEffect)(() => {
+    if (nativeIDRef.current) {
+      _NativePasteInputModule.default.registerTextInput(nativeIDRef.current, {
+        disableCopyPaste,
+        smartPunctuation
+      });
+    }
+  }, [disableCopyPaste, smartPunctuation]);
+  return /*#__PURE__*/(0, _jsxRuntime.jsx)(_reactNative.TextInput, {
+    ref: textInputRef,
+    ...textInputProps
+  });`,
+        `  // [paseo-ios15] paste input focus re-register
+  const configRef = (0, _react.useRef)({ disableCopyPaste, smartPunctuation });
+  configRef.current = { disableCopyPaste, smartPunctuation };
+  const didMountConfigEffectRef = (0, _react.useRef)(false);
+  const registerCurrentInput = () => {
+    const nativeTag = textInputRef.current?.__nativeTag;
+    if (!nativeTag) return false;
+    const nextID = \`PasteInput_\${nativeTag}\`;
+    if (nativeIDRef.current && nativeIDRef.current !== nextID) {
+      _NativePasteInputModule.default.unregisterTextInput(nativeIDRef.current);
+    }
+    nativeIDRef.current = nextID;
+    _NativePasteInputModule.default.registerTextInput(nextID, configRef.current);
+    return true;
+  };
+
+  // Register/unregister with native module on mount/unmount
+  (0, _react.useEffect)(() => {
+    let cancelled = false;
+    let rafId = null;
+    const subscription = PasteInputEventEmitter.addListener('onPaste', event => {
+      if (nativeIDRef.current && event.nativeID === nativeIDRef.current) {
+        onPasteRef.current?.(event.error || null, event.data);
+      }
+    });
+
+    if (!registerCurrentInput() && typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(() => {
+        if (!cancelled) registerCurrentInput();
+      });
+    }
+
+    // Cleanup on unmount
+    return () => {
+      cancelled = true;
+      if (rafId != null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+      subscription.remove();
+      if (nativeIDRef.current) {
+        _NativePasteInputModule.default.unregisterTextInput(nativeIDRef.current);
+        nativeIDRef.current = null;
+      }
+    };
+  }, []); // Empty deps - only run on mount/unmount
+
+  // Update config if props change
+  (0, _react.useEffect)(() => {
+    if (!didMountConfigEffectRef.current) {
+      didMountConfigEffectRef.current = true;
+      return;
+    }
+    if (nativeIDRef.current) {
+      _NativePasteInputModule.default.registerTextInput(nativeIDRef.current, {
+        disableCopyPaste,
+        smartPunctuation
+      });
+    }
+  }, [disableCopyPaste, smartPunctuation]);
+
+  // [paseo-ios15] re-register on focus; keep the composer's own onFocus handler.
+  const handleFocus = e => {
+    registerCurrentInput();
+    textInputProps.onFocus?.(e);
+  };
+  return /*#__PURE__*/(0, _jsxRuntime.jsx)(_reactNative.TextInput, {
+    ref: textInputRef,
+    ...textInputProps,
+    onFocus: handleFocus
+  });`,
+        "lib/commonjs/PasteInput.js mount/focus re-registration",
+      ],
+    ],
+    "lib/commonjs/PasteInput.js paste focus re-register"
+  );
+
+  patchStrictFile(
+    path.join(appDir, "src", "composer", "input", "input.tsx"),
+    "[paseo-ios15] blur inactive touch composer",
+    [
+      [
+        `      if (!isPaneFocused && isWeb && !finePointer) {
+        // Hiding a retained tab only blurs its editor after the browser renders.
+        // A quick return before that frame would otherwise keep touch focus.
+        textInputRef.current?.blur();
+      }`,
+        `      // [paseo-ios15] blur inactive touch composer
+      if (!isPaneFocused && !finePointer) {
+        textInputRef.current?.blur();
+      }`,
+        "blur inactive touch composer on native too",
+      ],
+    ],
+    "composer/input/input.tsx blur inactive touch composer"
+  );
+
+  patchStrictFile(
+    path.join(appDir, "src", "components", "ui", "text-input", "text-input.native.tsx"),
+    "[paseo-ios15] guard paste and focus by RetainedPanel active state",
+    [
+      [
+        `import React, {
+  forwardRef,`,
+        `import React, {
+  forwardRef,
+  useEffect,`,
+        "useEffect import",
+      ],
+      [
+        'import { useIsInsideBottomSheet } from "@/components/ui/bottom-sheet-scope";',
+        'import { useIsInsideBottomSheet } from "@/components/ui/bottom-sheet-scope";\nimport { useRetainedPanelActive } from "@/components/retained-panel";',
+        "useRetainedPanelActive import",
+      ],
+      [
+        `    const setReplacementFocus = useCallback((autoFocus: boolean) => {
+      setReplacement((current) => ({ ...current, autoFocus }));
+    }, []);
+
+    useImperativeHandle(`,
+        `    const setReplacementFocus = useCallback((autoFocus: boolean) => {
+      setReplacement((current) => ({ ...current, autoFocus }));
+    }, []);
+
+    // [paseo-ios15] guard paste and focus by RetainedPanel active state
+    const isRetainedPanelActive = useRetainedPanelActive();
+    const isRetainedPanelActiveRef = useRef(isRetainedPanelActive);
+    isRetainedPanelActiveRef.current = isRetainedPanelActive;
+    useEffect(() => {
+      if (!isRetainedPanelActive) {
+        if (isAwaitingReplacementRef.current) {
+          setReplacementFocus(false);
+        } else {
+          inputRef.current?.blur();
+        }
+      }
+    }, [isRetainedPanelActive, setReplacementFocus]);
+
+    useImperativeHandle(`,
+        "RetainedPanel active guard in EditingTextInputNative",
+      ],
+      [
+        `    const handlePaste = useCallback(
+      (error: string | null | undefined, files: PastedFile[]) => {
+        if (error) {`,
+        `    const handlePaste = useCallback(
+      (error: string | null | undefined, files: PastedFile[]) => {
+        // [paseo-ios15] ignore paste events from inactive retained panels
+        if (!isRetainedPanelActiveRef.current) return;
+        if (error) {`,
+        "handlePaste inactive-panel guard",
+      ],
+    ],
+    "text-input.native.tsx RetainedPanel paste/focus guard"
+  );
+}
+
 if (stage === "pre-install") {
   patchPreInstallExpo54Hybrid();
 } else if (stage === "pre-prebuild") {
   verifyNoStaleExpo56Plus();
   verifyHybridRuntimeDeps();
   patchExpoImageNativeSafety();
+  patchPasteInputIOS();
+  patchCustomAppIcons();
   patchAppConfig();
   patchCompactMobileUI();
   patchReactNativeMinIos();
