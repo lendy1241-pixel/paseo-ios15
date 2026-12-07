@@ -524,6 +524,19 @@ try {
   const indexTsPath = path.join(appDir, "index.ts");
   if (fs.existsSync(indexTsPath)) {
     const appVersionLabel = `v${JSON.parse(fs.readFileSync(path.join(appDir, "package.json"), "utf8")).version || "?"}`;
+    // Keep upstream's pre-render side effects. v0.20.0 routing waits on hydrateLastWorkspaceSelection();
+    // dropping it leaves the JS startup splash up forever (R12 root cause).
+    const upstreamIndexSrc = fs.readFileSync(indexTsPath, "utf8");
+    const upstreamBootCalls = [
+      ["sweepOrphanedWorkspaceDrafts", "./src/workspace-tabs/sweep-orphaned-drafts"],
+      ["hydrateLastWorkspaceSelection", "./src/stores/navigation-active-workspace-store"],
+    ]
+      .filter(([fn]) => upstreamIndexSrc.includes(`void ${fn}();`))
+      .map(([fn, mod]) => {
+        console.log(`[hybrid] Keeping upstream boot call ${fn}() in index.ts`);
+        return `  currentStage = "7b:${fn}";\n  void require("${mod}").${fn}();\n  bootStages.push(currentStage);\n`;
+      })
+      .join("");
     const safeIndexTs = `/* Paseo ${appVersionLabel} x Expo 54 iOS 15.0 safe bootstrap + early diagnostic shield */
 const g = globalThis;
 ${v0200DiagBootstrap}
@@ -649,6 +662,7 @@ try {
   const { RootApp } = require("./src/root-app");
   bootStages.push(currentStage);
 
+${upstreamBootCalls}
   currentStage = "8:start-and-render";
   startWatchdog();
   renderRootComponent(RootApp);
