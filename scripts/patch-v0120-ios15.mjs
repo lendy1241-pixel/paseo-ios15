@@ -831,6 +831,11 @@ export const useEffectEvent: <T extends AnyFunction>(callback: T) => T =
   // 21. Downscale every picked photo on the iOS15 hybrid (R15): large JPEG/PNG originals are
   // re-rendered at 2000px, and RAW/DNG becomes downscaled JPEG instead of full-size lossless PNG.
   patchPickedImageDownscale(srcRoot);
+
+  // 22. R16: add a native "Take photo" entry to the composer "+" attachment menu.
+  patchCameraAttachment(srcRoot);
+  // 23. R16: request an iOS background grace window so in-flight sends/uploads finish.
+  patchBackgroundGrace(appDir);
 }
 
 function patchStrictFile(filePath, marker, edits, label) {
@@ -996,6 +1001,266 @@ function convertedFormat(
     ],
     "picked image downscale"
   );
+}
+
+// R16: native camera capture from the composer "+" attachment menu. The camera
+// result goes through the same normalizePickedImageAssets() as pickImages, so
+// R15's 2000px downscale applies to photos too.
+function patchCameraAttachment(srcRoot) {
+  const hookPath = path.join(srcRoot, "hooks", "use-image-attachment-picker.ts");
+  if (!fs.existsSync(hookPath)) {
+    console.log(`[hybrid] skip camera attachment hook: ${path.relative(repoDir, hookPath)} not found`);
+  } else {
+    patchStrictFile(
+      hookPath,
+      "// [paseo-ios15] R16 native camera attachment",
+      [
+        [
+          `interface UseImageAttachmentPickerResult {
+  pickImages: () => Promise<PickedImageAttachmentInput[] | null>;
+}`,
+          `interface UseImageAttachmentPickerResult {
+  pickImages: () => Promise<PickedImageAttachmentInput[] | null>;
+  // [paseo-ios15] R16 native camera attachment
+  takePhoto: () => Promise<PickedImageAttachmentInput[] | null>;
+}`,
+          "takePhoto in UseImageAttachmentPickerResult",
+        ],
+        [
+          `  return { pickImages };
+}`,
+          `  // [paseo-ios15] R16: same normalization as pickImages (incl. R15 2000px downscale).
+  const takePhoto = useCallback(async () => {
+    if (isPickingRef.current) {
+      return null;
+    }
+    isPickingRef.current = true;
+    try {
+      const permission = await ImagePicker.requestCameraPermissionsAsync();
+      if (!permission.granted) {
+        Alert.alert(
+          t("imageAttachmentPicker.permissionTitle"),
+          t("imageAttachmentPicker.permissionMessage"),
+        );
+        return null;
+      }
+      const result = await ImagePicker.launchCameraAsync({
+        mediaTypes: ["images"] as ImagePicker.MediaType[],
+        quality: 1,
+      });
+
+      if (result.canceled) {
+        return null;
+      }
+
+      return await normalizePickedImageAssets(result.assets);
+    } catch (error) {
+      console.error("[ImageAttachmentPicker] Failed to take photo:", error);
+      Alert.alert(t("imageAttachmentPicker.errorTitle"), t("imageAttachmentPicker.failedToSelect"));
+      return null;
+    } finally {
+      isPickingRef.current = false;
+    }
+  }, [t]);
+
+  return { pickImages, takePhoto };
+}`,
+          "takePhoto callback",
+        ],
+      ],
+      "camera attachment hook"
+    );
+  }
+
+  const composerPath = path.join(srcRoot, "composer", "index.tsx");
+  if (!fs.existsSync(composerPath)) {
+    console.log(`[hybrid] skip camera attachment composer: ${path.relative(repoDir, composerPath)} not found`);
+  } else {
+    const composerSrc = fs.readFileSync(composerPath, "utf8");
+    // v0.20.0 uses per-icon subpath imports; v0.19.1 uses named imports from the
+    // package root. Do not force-adapt the old tree: report a skip instead.
+    if (!composerSrc.includes('import ImageIcon from "lucide-react-native/icons/image";')) {
+      console.log(`[hybrid] skip camera attachment composer: lucide icon import anchor differs (v0.19.1) -> ${path.relative(repoDir, composerPath)}`);
+    } else {
+      patchStrictFile(
+        composerPath,
+        "// [paseo-ios15] R16 camera attachment menu",
+        [
+          [
+            `import ImageIcon from "lucide-react-native/icons/image";`,
+            `import ImageIcon from "lucide-react-native/icons/image";
+import CameraIcon from "lucide-react-native/icons/camera";`,
+            "CameraIcon import",
+          ],
+          [
+            `  const { pickImages } = useImageAttachmentPicker();`,
+            `  const { pickImages, takePhoto } = useImageAttachmentPicker();`,
+            "takePhoto hook destructure",
+          ],
+          [
+            `  const handlePickImage = useCallback(async () => {
+    const newImages = await pickAndPersistImages({
+      pickImages,
+      persister: composerImageAttachmentPersister,
+    });
+    if (newImages.length === 0) return;
+    addImages(newImages);
+  }, [addImages, pickImages]);
+`,
+            `  const handlePickImage = useCallback(async () => {
+    const newImages = await pickAndPersistImages({
+      pickImages,
+      persister: composerImageAttachmentPersister,
+    });
+    if (newImages.length === 0) return;
+    addImages(newImages);
+  }, [addImages, pickImages]);
+
+  // [paseo-ios15] R16 camera attachment menu
+  const handleTakePhoto = useCallback(async () => {
+    const newImages = await pickAndPersistImages({
+      pickImages: takePhoto,
+      persister: composerImageAttachmentPersister,
+    });
+    if (newImages.length === 0) return;
+    addImages(newImages);
+  }, [addImages, takePhoto]);
+`,
+            "handleTakePhoto callback",
+          ],
+          [
+            `    if (isNative) {
+      items.push({
+        id: "paste-image",`,
+            `    if (isNative) {
+      items.push({
+        id: "camera",
+        label: t("composer.attachments.takePhoto"),
+        icon: <ThemedCameraIcon size={ICON_SIZE.md} uniProps={iconForegroundMutedMapping} />,
+        onSelect: () => {
+          void handleTakePhoto();
+        },
+      });
+      items.push({
+        id: "paste-image",`,
+            "camera attachment menu item",
+          ],
+          [
+            `  }, [
+    forgePresentation,
+    handlePasteImage,
+    handlePickFile,
+    handlePickImage,
+    pluginAttachments.menuItems,
+    t,
+  ]);`,
+            `  }, [
+    forgePresentation,
+    handlePasteImage,
+    handlePickFile,
+    handlePickImage,
+    handleTakePhoto,
+    pluginAttachments.menuItems,
+    t,
+  ]);`,
+            "attachment menu useMemo deps",
+          ],
+          [
+            `const ThemedImageIcon = withUnistyles(ImageIcon);`,
+            `const ThemedImageIcon = withUnistyles(ImageIcon);
+const ThemedCameraIcon = withUnistyles(CameraIcon);`,
+            "ThemedCameraIcon",
+          ],
+        ],
+        "camera attachment composer"
+      );
+    }
+  }
+
+  // TranslationResources is derived from typeof en, so every locale catalog
+  // must carry the new key or tsgo reports a missing property.
+  const cameraI18n = [
+    { file: "en.ts", paste: `      pasteImage: "Paste image",`, value: "Take photo" },
+    { file: "zh-CN.ts", paste: `      pasteImage: "粘贴图片",`, value: "拍照" },
+    { file: "es.ts", paste: `      pasteImage: "Pegar imagen",`, value: "Take photo" },
+    { file: "fr.ts", paste: `      pasteImage: "Coller une image",`, value: "Take photo" },
+    { file: "ja.ts", paste: `      pasteImage: "画像を貼り付け",`, value: "Take photo" },
+    { file: "ar.ts", paste: `      pasteImage: "لصق صورة",`, value: "Take photo" },
+    { file: "ru.ts", paste: `      pasteImage: "Вставить изображение",`, value: "Take photo" },
+    { file: "pt-BR.ts", paste: `      pasteImage: "Colar imagem",`, value: "Take photo" },
+    { file: "ko.ts", paste: `      pasteImage: "이미지 붙여넣기",`, value: "Take photo" },
+  ];
+  for (const loc of cameraI18n) {
+    const filePath = path.join(srcRoot, "i18n", "resources", loc.file);
+    if (!fs.existsSync(filePath)) {
+      console.log(`[hybrid] skip camera attachment i18n: ${path.relative(repoDir, filePath)} not found`);
+      continue;
+    }
+    patchStrictFile(
+      filePath,
+      `takePhoto: ${JSON.stringify(loc.value)},`,
+      [
+        [
+          loc.paste,
+          `${loc.paste}\n      takePhoto: ${JSON.stringify(loc.value)},`,
+          "composer.attachments.takePhoto",
+        ],
+      ],
+      `camera attachment i18n (${loc.file})`
+    );
+  }
+}
+
+// R16: Objective-C module compiled by paseo-press-feedback's `source_files = "**/*.{h,m,swift}"`.
+function patchBackgroundGrace(appDir) {
+  const filePath = path.join(appDir, "modules", "paseo-press-feedback", "ios", "PaseoBackgroundGrace.m");
+  const marker = "[paseo-ios15] R16";
+  if (fs.existsSync(filePath)) {
+    if (fs.readFileSync(filePath, "utf8").includes(marker)) {
+      console.log(`[hybrid] Already applied background grace -> ${path.relative(repoDir, filePath)}`);
+    } else {
+      console.log(`[hybrid] skip background grace: ${path.relative(repoDir, filePath)} exists without R16 marker`);
+    }
+    return;
+  }
+  if (!fs.existsSync(path.dirname(filePath))) {
+    console.log(`[hybrid] skip background grace: ${path.relative(repoDir, path.dirname(filePath))} not found`);
+    return;
+  }
+  const source = `#import <UIKit/UIKit.h>
+// [paseo-ios15] R16: keep JS + sockets alive ~25s after backgrounding so in-flight sends/uploads finish.
+@interface PaseoBackgroundGrace : NSObject
+@end
+@implementation PaseoBackgroundGrace
+static UIBackgroundTaskIdentifier gPaseoGraceTask;
+static NSUInteger gPaseoGraceGeneration = 0;
++ (void)load {
+  gPaseoGraceTask = UIBackgroundTaskInvalid;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) { [PaseoBackgroundGrace paseo_begin]; }];
+    [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) { [PaseoBackgroundGrace paseo_end]; }];
+  });
+}
++ (void)paseo_begin {
+  [self paseo_end];
+  NSUInteger generation = ++gPaseoGraceGeneration;
+  gPaseoGraceTask = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"paseo-send-grace" expirationHandler:^{ [PaseoBackgroundGrace paseo_end]; }];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    if (generation == gPaseoGraceGeneration) { [PaseoBackgroundGrace paseo_end]; }
+  });
+}
++ (void)paseo_end {
+  UIBackgroundTaskIdentifier task = gPaseoGraceTask;
+  gPaseoGraceTask = UIBackgroundTaskInvalid;
+  if (task != UIBackgroundTaskInvalid) {
+    [UIApplication.sharedApplication endBackgroundTask:task];
+  }
+}
+@end
+`;
+  fs.writeFileSync(filePath, source, "utf8");
+  console.log(`[hybrid] Applied background grace -> ${path.relative(repoDir, filePath)}`);
 }
 
 // v0.20.0+ only: disable the native deflate-raw frame codec on the Expo 54 hybrid build.
