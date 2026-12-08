@@ -827,6 +827,10 @@ export const useEffectEvent: <T extends AnyFunction>(callback: T) => T =
   // of expo-image / SDWebImageSVGCoder (CoreSVG crashes on iOS 15 animated/complex SVGs), and
   // block SVG URIs from reaching expo-image's measureImage / ViewportImage on native.
   patchSvgPreviewSupport(srcRoot);
+
+  // 21. Downscale every picked photo on the iOS15 hybrid (R15): large JPEG/PNG originals are
+  // re-rendered at 2000px, and RAW/DNG becomes downscaled JPEG instead of full-size lossless PNG.
+  patchPickedImageDownscale(srcRoot);
 }
 
 function patchStrictFile(filePath, marker, edits, label) {
@@ -853,6 +857,145 @@ function patchStrictFile(filePath, marker, edits, label) {
   }
   fs.writeFileSync(filePath, src, "utf8");
   console.log(`[hybrid] Applied ${label} (${edits.length} edit(s)) -> ${path.relative(repoDir, filePath)}`);
+}
+
+// v0.19.1 / v0.20.0: downscale all picked photos on the iOS15 hybrid (R15). A 30MB RAW sent as
+// base64 inline plus a second photo can exceed the relay's 150s transfer budget; large JPEG/PNG
+// originals are re-rendered at MAX_PICKED_IMAGE_EDGE and RAW/DNG becomes compressed JPEG.
+function patchPickedImageDownscale(srcRoot) {
+  const filePath = path.join(srcRoot, "hooks", "picked-image-normalizer.ts");
+  if (!fs.existsSync(filePath)) {
+    console.log(`[hybrid] skip picked image downscale: ${path.relative(repoDir, filePath)} not found`);
+    return;
+  }
+  patchStrictFile(
+    filePath,
+    "// [paseo-ios15] downscale all picked photos (R15)",
+    [
+      [
+        `/**
+ * Longest edge, in pixels, applied when converting HEIC/HEIF camera photos to JPEG.
+ * Already-supported JPEG/PNG assets keep their original resolution and quality.
+ */
+export const MAX_PICKED_IMAGE_EDGE = 2000;`,
+        `/**
+ * Longest edge, in pixels, applies to all picked photos on the iOS15 hybrid.
+ */
+// [paseo-ios15] downscale all picked photos (R15)
+export const MAX_PICKED_IMAGE_EDGE = 2000;`,
+        "MAX_PICKED_IMAGE_EDGE comment",
+      ],
+      [
+        `function isHeifAsset(asset: ExpoImagePickerAssetLike, header: Uint8Array | null): boolean {
+  if (isHeifHeader(header)) {
+    return true;
+  }
+  const mimeType = asset.mimeType?.split(";")[0]?.trim().toLowerCase();
+  if (mimeType === "image/heic" || mimeType === "image/heif") {
+    return true;
+  }
+  return [asset.uri, asset.fileName].some((path) => {
+    const extension = extensionFromPath(path);
+    return extension === "heic" || extension === "heif";
+  });
+}
+`,
+        `function isHeifAsset(asset: ExpoImagePickerAssetLike, header: Uint8Array | null): boolean {
+  if (isHeifHeader(header)) {
+    return true;
+  }
+  const mimeType = asset.mimeType?.split(";")[0]?.trim().toLowerCase();
+  if (mimeType === "image/heic" || mimeType === "image/heif") {
+    return true;
+  }
+  return [asset.uri, asset.fileName].some((path) => {
+    const extension = extensionFromPath(path);
+    return extension === "heic" || extension === "heif";
+  });
+}
+
+// [paseo-ios15] downscale all picked photos (R15)
+const RAW_PHOTO_EXTENSIONS = new Set([
+  "dng", "raw", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf",
+]);
+
+function isRawPhotoAsset(asset: ExpoImagePickerAssetLike): boolean {
+  const mimeType = asset.mimeType?.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (mimeType.includes("dng") || mimeType.includes("raw")) {
+    return true;
+  }
+  return RAW_PHOTO_EXTENSIONS.has(extensionFromPath(asset.fileName ?? asset.uri) ?? "");
+}
+`,
+        "isRawPhotoAsset helper",
+      ],
+      [
+        `/**
+ * Camera photos (HEIC on iPhone) have no transparency, so JPEG keeps them small.
+ * Other unsupported formats may carry alpha and become lossless PNG.
+ */
+function convertedFormat(
+  asset: ExpoImagePickerAssetLike,
+  header: Uint8Array | null,
+): SupportedPickedImageFormat {
+  return isHeifAsset(asset, header) ? JPEG_FORMAT : PNG_FORMAT;
+}`,
+        `/**
+ * Camera photos (HEIC on iPhone) and RAW/DNG photos have no transparency, so JPEG keeps them small.
+ * Other unsupported formats may carry alpha and become lossless PNG.
+ */
+// [paseo-ios15] downscale all picked photos (R15)
+function convertedFormat(
+  asset: ExpoImagePickerAssetLike,
+  header: Uint8Array | null,
+): SupportedPickedImageFormat {
+  return isHeifAsset(asset, header) || isRawPhotoAsset(asset) ? JPEG_FORMAT : PNG_FORMAT;
+}`,
+        "convertedFormat RAW -> JPEG",
+      ],
+      [
+        `      const supportedFormat = pickedAssetSupportedFormat(asset, header);
+      if (supportedFormat) {
+        return {
+          source: { kind: "file_uri", uri: asset.uri },
+          mimeType: supportedFormat.mimeType,
+          fileName: replaceFileExtension(asset.fileName, supportedFormat.extension),
+        };
+      }
+
+      const outputFormat = convertedFormat(asset, header);
+      const resize = isHeifAsset(asset, header) ? resizeToFit(asset) : null;`,
+        `      const supportedFormat = pickedAssetSupportedFormat(asset, header);
+      if (supportedFormat) {
+        const fit = resizeToFit(asset);
+        if (fit === null) {
+          return {
+            source: { kind: "file_uri", uri: asset.uri },
+            mimeType: supportedFormat.mimeType,
+            fileName: replaceFileExtension(asset.fileName, supportedFormat.extension),
+          };
+        }
+        // [paseo-ios15] downscale all picked photos (R15)
+        const renderedUri = await render(asset.uri, {
+          format: supportedFormat.render,
+          compress: JPEG_COMPRESS,
+          resize: fit,
+        });
+        return {
+          source: { kind: "file_uri", uri: renderedUri },
+          mimeType: supportedFormat.mimeType,
+          fileName: replaceFileExtension(asset.fileName, supportedFormat.extension),
+        };
+      }
+
+      const outputFormat = convertedFormat(asset, header);
+      // [paseo-ios15] downscale all picked photos (R15)
+      const resize = resizeToFit(asset);`,
+        "normalizePickedImageAssetsWith downscale branches",
+      ],
+    ],
+    "picked image downscale"
+  );
 }
 
 // v0.20.0+ only: disable the native deflate-raw frame codec on the Expo 54 hybrid build.
