@@ -836,6 +836,8 @@ export const useEffectEvent: <T extends AnyFunction>(callback: T) => T =
   patchCameraAttachment(srcRoot);
   // 23. R16: request an iOS background grace window so in-flight sends/uploads finish.
   patchBackgroundGrace(appDir);
+  // 24. R17: a backgrounded app no longer counts as present, so finished replies are pushed.
+  patchBackgroundAwayPresence(srcRoot);
 }
 
 function patchStrictFile(filePath, marker, edits, label) {
@@ -862,6 +864,58 @@ function patchStrictFile(filePath, marker, edits, label) {
   }
   fs.writeFileSync(filePath, src, "utf8");
   console.log(`[hybrid] Applied ${label} (${edits.length} edit(s)) -> ${path.relative(repoDir, filePath)}`);
+}
+
+// R17: the daemon's PRESENCE_THRESHOLD_MS (180s) suppresses a push while any connected client
+// looks present. Backgrounding the app leaves lastActivityAtMs fresh, so a reply that finishes
+// after the user swipes away is never pushed. Age that timestamp past the threshold on blur;
+// returning to the foreground still restores it through upstream recordUserActivity().
+function patchBackgroundAwayPresence(srcRoot) {
+  patchStrictFile(
+    path.join(srcRoot, "hooks", "client-activity-tracker.ts"),
+    "[paseo-ios15] background = away",
+    [
+      [
+        `export const HEARTBEAT_INTERVAL_MS = 15_000;`,
+        `export const HEARTBEAT_INTERVAL_MS = 15_000;
+// [paseo-ios15] background = away: well past the daemon's 180s PRESENCE_THRESHOLD_MS, with margin
+// for clock skew between the phone and the daemon host.
+const BACKGROUND_AWAY_ACTIVITY_AGE_MS = 600_000;`,
+        "BACKGROUND_AWAY_ACTIVITY_AGE_MS constant",
+      ],
+      [
+        `  let lastActivityAtMs = now();`,
+        `  let lastActivityAtMs = input.initialAppVisible ? now() : now() - BACKGROUND_AWAY_ACTIVITY_AGE_MS;`,
+        "tracker created in the background starts away",
+      ],
+      [
+        `  function recordUserActivity(): void {
+    lastActivityAtMs = now();
+  }`,
+        `  function recordUserActivity(): void {
+    // [paseo-ios15] background = away: late touch/focus events after blur must not refresh presence.
+    if (!appVisible) return;
+    lastActivityAtMs = now();
+  }`,
+        "no activity recorded while backgrounded",
+      ],
+      [
+        `      if (!nextVisible) {
+        backgroundedAtMs = now();
+        return { changed: true };
+      }`,
+        `      if (!nextVisible) {
+        backgroundedAtMs = now();
+        // [paseo-ios15] background = away: report the last activity as older than the daemon's
+        // presence window so a reply that finishes while the app is in the background is pushed.
+        lastActivityAtMs = Math.min(lastActivityAtMs, now() - BACKGROUND_AWAY_ACTIVITY_AGE_MS);
+        return { changed: true };
+      }`,
+        "background transition ages lastActivityAtMs",
+      ],
+    ],
+    "background = away presence"
+  );
 }
 
 // v0.19.1 / v0.20.0: downscale all picked photos on the iOS15 hybrid (R15). A 30MB RAW sent as
