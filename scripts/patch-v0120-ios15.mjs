@@ -4171,6 +4171,373 @@ function patchSendButtonLightBlue() {
   );
 }
 
+// R19: "晴空" — UI-only redesign on top of R18. Gated by ENABLE_SKY_REDESIGN so A/B verification
+// can disable it without touching any existing patch. Every sub-patch is strict: a missing anchor
+// throws instead of WARN-skipping, and each file carries a marker for idempotent re-runs.
+const ENABLE_SKY_REDESIGN = true;
+
+function patchSkyRedesign() {
+  if (!ENABLE_SKY_REDESIGN) {
+    console.log("[sky] disabled");
+    return;
+  }
+  const srcRoot = path.join(appDir, "src");
+
+  // 1. Theme tokens + skyUserBubbleColor helper (src/styles/theme.ts).
+  patchStrictFile(
+    path.join(srcRoot, "styles", "theme.ts"),
+    "[paseo-ios15] sky redesign",
+    [
+      [
+        `const lightSemanticColors = buildLightSemanticColors({
+  surface0: "#ffffff",
+  surface1: "#fafafa",
+  surface2: "#f4f4f5",
+  surface3: "#e4e4e7",
+  surface4: "#d4d4d8",
+  surfaceSidebar: "#f4f4f5",
+  foreground: "#1a1a1e",
+  foregroundMuted: "#71717a",
+  foregroundExtraMuted: "#a1a1aa",
+  border: "#e4e4e7",
+  borderAccent: "#ececf1",
+  accent: "#20744A",
+  accentBright: "#239956",
+  accentForeground: "#ffffff",
+  primary: "#18181b",
+  primaryForeground: "#fafafa",
+  destructive: "#b04138",
+  terminalBlack: "#1a1a1e",
+  terminalBrightBlack: "#3f3f46",
+});`,
+        `const lightSemanticColors = buildLightSemanticColors({
+  surface0: "#FFFFFF",
+  surface1: "#F8FAFC",
+  surface2: "#F1F5F9",
+  surface3: "#E2E8F0",
+  surface4: "#CBD5E1",
+  surfaceSidebar: "#F8FAFC",
+  surfaceSidebarSelected: "#BAE6FD",
+  foregroundSidebarSelected: "#0369A1",
+  foreground: "#0F172A",
+  foregroundMuted: "#64748B",
+  foregroundExtraMuted: "#94A3B8",
+  border: "#E2E8F0",
+  borderAccent: "#DCE4EE",
+  accent: "#0284C7",
+  accentBright: "#0369A1",
+  accentForeground: "#FFFFFF",
+  primary: "#0F172A",
+  primaryForeground: "#F8FAFC",
+  destructive: "#b04138",
+  terminalBlack: "#1a1a1e",
+  terminalBrightBlack: "#3f3f46",
+});`,
+        "light semantic colors (sky)",
+      ],
+      [
+        `const paseoDarkColors = buildDarkSemanticColors({
+  surface0: "#181B1A",
+  surface1: "#1E2120",
+  surface2: "#272A29",
+  surface3: "#434645",
+  surface4: "#595B5B",
+  surfaceSidebar: "#141716",
+  foregroundMuted: "#A1A5A4",
+  foregroundExtraMuted: "#717574",
+  border: "#252B2A",
+  borderAccent: "#2F3534",
+  accent: "#20744A",
+  accentBright: "#7ccba0",
+  destructive: "#c64f43", // warm red, hue ~7 — reads as red (not pink) against the green tint
+  terminalBlack: "#141716",
+  terminalBrightBlack: "#434645",
+});`,
+        `const paseoDarkColors = buildDarkSemanticColors({
+  surface0: "#0F1419",
+  surface1: "#151B22",
+  surface2: "#1C242D",
+  surface3: "#2A3441",
+  surface4: "#3A4655",
+  surfaceSidebar: "#0B1015",
+  surfaceSidebarSelected: "#12324A",
+  foregroundSidebarSelected: "#7DD3FC",
+  foregroundMuted: "#9AA7B6",
+  foregroundExtraMuted: "#6B7787",
+  border: "#1E2731",
+  borderAccent: "#263140",
+  accent: "#0284C7",
+  accentBright: "#7DD3FC",
+  destructive: "#c64f43", // warm red, hue ~7 — reads as red (not pink) against the green tint
+  terminalBlack: "#0B1015",
+  terminalBrightBlack: "#2A3441",
+});`,
+        "default dark semantic colors (sky)",
+      ],
+      [
+        `export const BORDER_RADIUS = {
+  none: 0,
+  sm: 2,
+  base: 4,
+  md: 6,
+  lg: 8,
+  xl: 12,
+  "2xl": 16,
+  full: 9999,
+} as const;`,
+        `// [paseo-ios15] sky redesign: border radius
+export const BORDER_RADIUS = {
+  none: 0,
+  sm: 2,
+  base: 4,
+  md: 6,
+  lg: 10,
+  xl: 14,
+  "2xl": 20,
+  full: 9999,
+} as const;`,
+        "border radius (sky)",
+      ],
+      [
+        `const lightShadow = {
+  sm: {
+    shadowColor: "rgba(0, 0, 0, 0.08)",
+    shadowOffset: { width: 0, height: 2 },
+    shadowRadius: 8,
+    elevation: 2,
+  },
+  md: {
+    shadowColor: "rgba(0, 0, 0, 0.04)",
+    shadowOffset: { width: 0, height: 4 },
+    shadowRadius: 16,
+    elevation: 4,
+  },`,
+        `const lightShadow = {
+  sm: {
+    shadowColor: "rgba(15, 23, 42, 0.06)",
+    shadowOffset: { width: 0, height: 2 },
+    shadowRadius: 10,
+    elevation: 2,
+  },
+  md: {
+    shadowColor: "rgba(15, 23, 42, 0.08)",
+    shadowOffset: { width: 0, height: 6 },
+    shadowRadius: 20,
+    elevation: 4,
+  },`,
+        "light shadow sm/md (sky)",
+      ],
+      [
+        `    name: "dark",
+    group: "primary",
+    unistylesName: "dark",
+    theme: darkTheme,
+    swatch: "#2D8B62",`,
+        `    name: "dark",
+    group: "primary",
+    unistylesName: "dark",
+    theme: darkTheme,
+    swatch: "#0284C7",`,
+        "dark theme swatch (sky)",
+      ],
+      [
+        `export function getNextThemePreference(current: ThemePreference): ThemePreference {
+  const currentIndex = THEME_OPTIONS.findIndex((option) => option.name === current);
+  const nextIndex = (currentIndex + 1) % THEME_OPTIONS.length;
+  return THEME_OPTIONS[nextIndex]?.name ?? THEME_OPTIONS[0].name;
+}`,
+        `export function getNextThemePreference(current: ThemePreference): ThemePreference {
+  const currentIndex = THEME_OPTIONS.findIndex((option) => option.name === current);
+  const nextIndex = (currentIndex + 1) % THEME_OPTIONS.length;
+  return THEME_OPTIONS[nextIndex]?.name ?? THEME_OPTIONS[0].name;
+}
+
+// [paseo-ios15] sky redesign: user bubble color helper
+export function skyUserBubbleColor(theme: { colorScheme: "light" | "dark"; colors: { surface0: string; surface3: string } }): string {
+  if (theme.colorScheme === "light") return "#E0F2FE";
+  if (theme.colors.surface0 === "#0F1419") return "#12324A"; // 仅默认 dark（晴空暗色）
+  return theme.colors.surface3; // 其它暗色变体保持上游
+}`,
+        "skyUserBubbleColor helper",
+      ],
+    ],
+    "[sky] theme tokens"
+  );
+
+  // 2. User message bubble (src/components/message.tsx).
+  patchStrictFile(
+    path.join(srcRoot, "components", "message.tsx"),
+    "[paseo-ios15] sky redesign",
+    [
+      [
+        `import { ICON_SIZE, type Theme } from "@/styles/theme";`,
+        `import { ICON_SIZE, skyUserBubbleColor, type Theme } from "@/styles/theme";`,
+        "message.tsx skyUserBubbleColor import",
+      ],
+      [
+        `  bubble: {
+    backgroundColor: theme.colors.surface3,
+    borderRadius: theme.borderRadius["2xl"],
+    borderTopRightRadius: theme.borderRadius.sm,
+    paddingHorizontal: theme.spacing[4],
+    paddingVertical: theme.spacing[4],
+    minWidth: 0,
+    flexShrink: 1,
+  },`,
+        `  // [paseo-ios15] sky redesign: user bubble
+  bubble: {
+    backgroundColor: skyUserBubbleColor(theme),
+    borderRadius: theme.borderRadius["2xl"],
+    borderTopRightRadius: 6,
+    paddingHorizontal: theme.spacing[3.5],
+    paddingVertical: theme.spacing[3],
+    minWidth: 0,
+    flexShrink: 1,
+  },`,
+        "user bubble style (sky)",
+      ],
+    ],
+    "[sky] user bubble"
+  );
+
+  // 3. EdgeFade backdrop for the user bubble (src/components/ui/edge-fade.tsx).
+  patchStrictFile(
+    path.join(srcRoot, "components", "ui", "edge-fade.tsx"),
+    "[paseo-ios15] sky redesign",
+    [
+      [
+        `import type { Theme } from "@/styles/theme";`,
+        `import { skyUserBubbleColor, type Theme } from "@/styles/theme";`,
+        "edge-fade.tsx skyUserBubbleColor import",
+      ],
+      [
+        `type EdgeFadeBackdrop = "surface0" | "surfaceWorkspace" | "surface3";`,
+        `// [paseo-ios15] sky redesign: userBubble backdrop
+type EdgeFadeBackdrop = "surface0" | "surfaceWorkspace" | "surface3" | "userBubble";`,
+        "EdgeFadeBackdrop userBubble variant",
+      ],
+      [
+        `const backdropColorMappings: Record<EdgeFadeBackdrop, (theme: Theme) => { color: string }> = {
+  surface3: (theme) => ({ color: theme.colors.surface3 }),
+  surface0: (theme) => ({ color: theme.colors.surface0 }),
+  surfaceWorkspace: (theme) => ({ color: theme.colors.surfaceWorkspace }),
+};`,
+        `const backdropColorMappings: Record<EdgeFadeBackdrop, (theme: Theme) => { color: string }> = {
+  surface3: (theme) => ({ color: theme.colors.surface3 }),
+  surface0: (theme) => ({ color: theme.colors.surface0 }),
+  surfaceWorkspace: (theme) => ({ color: theme.colors.surfaceWorkspace }),
+  userBubble: (theme) => ({ color: skyUserBubbleColor(theme) }),
+};`,
+        "userBubble backdrop color mapping",
+      ],
+    ],
+    "[sky] edge-fade backdrop"
+  );
+
+  // 4. Long-message fade uses the same color as the bubble (src/components/user-message/index.tsx).
+  patchStrictFile(
+    path.join(srcRoot, "components", "user-message", "index.tsx"),
+    'backdrop="userBubble"',
+    [
+      [
+        `          <EdgeFade edge="bottom" solidFraction={0} backdrop="surface3" style={styles.fade} />`,
+        // No JSX comment here: this element sits inside `cond ? ( ... ) : null`, where a
+        // sibling `{/* */}` would be a syntax error. The "userBubble" backdrop is the marker.
+        `          <EdgeFade edge="bottom" solidFraction={0} backdrop="userBubble" style={styles.fade} />`,
+        "MessagePreview fade backdrop",
+      ],
+    ],
+    "[sky] user-message fade"
+  );
+
+  // 5. Composer: floating card shadow + press feedback (src/composer/input/input.tsx).
+  patchStrictFile(
+    path.join(srcRoot, "composer", "input", "input.tsx"),
+    "[paseo-ios15] sky redesign",
+    [
+      [
+        `function VoiceButtonTooltip({`,
+        `// [paseo-ios15] sky redesign: press feedback
+function skyPressInHaptic() {
+  if (supportsTouchHaptics) void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+}
+
+function VoiceButtonTooltip({`,
+        "skyPressInHaptic helper",
+      ],
+      [
+        `      <TooltipTrigger
+        onPress={onVoicePress}
+        disabled={!isDictationStartEnabled}`,
+        `      <TooltipTrigger
+        onPress={onVoicePress}
+        onPressIn={skyPressInHaptic}
+        disabled={!isDictationStartEnabled}`,
+        "voice button press-in haptic",
+      ],
+      [
+        `      <TooltipTrigger
+        onPress={canPressLoadingButton ? onSubmitLoadingPress : onDefaultSendAction}
+        onLongPress={canPressLoadingButton ? undefined : onLongPressSend}`,
+        `      <TooltipTrigger
+        onPress={canPressLoadingButton ? onSubmitLoadingPress : onDefaultSendAction}
+        onPressIn={skyPressInHaptic}
+        onLongPress={canPressLoadingButton ? undefined : onLongPressSend}`,
+        "send button press-in haptic",
+      ],
+      [
+        `        Boolean(pressed) && isDictating && styles.discPressed,
+        !isDictationStartEnabled && styles.buttonDisabled,
+      ],`,
+        `        Boolean(pressed) && isDictating && styles.discPressed,
+        Boolean(pressed) && styles.skyPressedScale,
+        !isDictationStartEnabled && styles.buttonDisabled,
+      ],`,
+        "voice button pressed scale",
+      ],
+      [
+        `  inputWrapperCompact: {
+    ...theme.shadow.sm,
+  },`,
+        `  inputWrapperCompact: {
+    ...theme.shadow.md, shadowOpacity: 1,
+  },`,
+        "composer card shadow md",
+      ],
+      [
+        `  discPressed: {
+    opacity: 0.7,
+  },`,
+        `  discPressed: {
+    opacity: 0.7,
+    transform: [{ scale: 0.92 }],
+  },
+  skyPressedScale: {
+    transform: [{ scale: 0.92 }],
+  },`,
+        "send/voice pressed scale styles",
+      ],
+    ],
+    "[sky] composer shadow + press feedback"
+  );
+
+  // 6. 120Hz on iPhone 13 Pro (packages/app/app.config.js).
+  patchStrictFile(
+    path.join(appDir, "app.config.js"),
+    "[paseo-ios15] sky redesign",
+    [
+      [
+        `        ITSAppUsesNonExemptEncryption: false,`,
+        `        ITSAppUsesNonExemptEncryption: false,
+        // [paseo-ios15] sky redesign: 120Hz
+        CADisableMinimumFrameDurationOnPhone: true,`,
+        "CADisableMinimumFrameDurationOnPhone infoPlist key",
+      ],
+    ],
+    "[sky] 120Hz infoPlist"
+  );
+}
+
 // R18: hide the realtime voice mode disc while the daemon reports voice mode off. Only an
 // explicit `enabled === false` hides it; a missing capability (old daemon, before server_info)
 // keeps upstream behavior. With no voice mode, MessageInput puts a disabled Send in the disc.
@@ -4249,7 +4616,9 @@ function patchHideVoiceModeWhenDisabled() {
   );
 }
 
-if (stage === "pre-install") {
+if (process.env.PASEO_SKY_ONLY === "1") {
+  patchSkyRedesign();
+} else if (stage === "pre-install") {
   patchPreInstallExpo54Hybrid();
 } else if (stage === "pre-prebuild") {
   verifyNoStaleExpo56Plus();
@@ -4260,6 +4629,7 @@ if (stage === "pre-install") {
   patchCodeBlockCopyFeedback();
   patchSendButtonLightBlue();
   patchHideVoiceModeWhenDisabled();
+  patchSkyRedesign();
   patchAppConfig();
   patchCompactMobileUI();
   patchReactNativeMinIos();
