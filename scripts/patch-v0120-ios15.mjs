@@ -4171,6 +4171,84 @@ function patchSendButtonLightBlue() {
   );
 }
 
+// R18: hide the realtime voice mode disc while the daemon reports voice mode off. Only an
+// explicit `enabled === false` hides it; a missing capability (old daemon, before server_info)
+// keeps upstream behavior. With no voice mode, MessageInput puts a disabled Send in the disc.
+function patchHideVoiceModeWhenDisabled() {
+  patchStrictFile(
+    path.join(appDir, "src", "composer", "index.tsx"),
+    "[paseo-ios15] hide voice mode when disabled",
+    [
+      [
+        `function offersVoiceMode(input: {
+  isVoiceModeForAgent: boolean;
+  hasAgent: boolean;
+  isAgentRunning: boolean;
+  showVoice: boolean;
+}): boolean {
+  return input.showVoice && !input.isVoiceModeForAgent && input.hasAgent && !input.isAgentRunning;
+}`,
+        `function offersVoiceMode(input: {
+  isVoiceModeForAgent: boolean;
+  hasAgent: boolean;
+  isAgentRunning: boolean;
+  showVoice: boolean;
+  isVoiceModeEnabledOnHost: boolean;
+}): boolean {
+  return (
+    input.showVoice &&
+    input.isVoiceModeEnabledOnHost &&
+    !input.isVoiceModeForAgent &&
+    input.hasAgent &&
+    !input.isAgentRunning
+  );
+}`,
+        "offersVoiceMode requires voice mode enabled on host",
+      ],
+      [
+        `  const isVoiceModeForAgent = resolveIsVoiceModeForAgent(voice, serverId, agentId);
+`,
+        `  const isVoiceModeForAgent = resolveIsVoiceModeForAgent(voice, serverId, agentId);
+  // [paseo-ios15] hide voice mode when disabled: only an explicit false from the daemon hides it.
+  const isVoiceModeEnabledOnHost = useSessionStore(
+    (state) => state.sessions[serverId]?.serverInfo?.capabilities?.voice?.voice?.enabled !== false,
+  );
+`,
+        "isVoiceModeEnabledOnHost selector",
+      ],
+      [
+        `      offersVoiceMode({
+        isVoiceModeForAgent,
+        hasAgent,
+        isAgentRunning,
+        showVoice: mode.showVoice,
+      }) ? (`,
+        `      offersVoiceMode({
+        isVoiceModeForAgent,
+        hasAgent,
+        isAgentRunning,
+        showVoice: mode.showVoice,
+        isVoiceModeEnabledOnHost,
+      }) ? (`,
+        "voiceModeContent passes isVoiceModeEnabledOnHost",
+      ],
+      [
+        `      isVoiceModeForAgent,
+      isVoiceSwitching,
+      mode.showVoice,
+      realtimeVoiceButtonStyle,`,
+        `      isVoiceModeForAgent,
+      isVoiceModeEnabledOnHost,
+      isVoiceSwitching,
+      mode.showVoice,
+      realtimeVoiceButtonStyle,`,
+        "voiceModeContent deps include isVoiceModeEnabledOnHost",
+      ],
+    ],
+    "hide voice mode when disabled"
+  );
+}
+
 if (stage === "pre-install") {
   patchPreInstallExpo54Hybrid();
 } else if (stage === "pre-prebuild") {
@@ -4181,6 +4259,7 @@ if (stage === "pre-install") {
   patchCustomAppIcons();
   patchCodeBlockCopyFeedback();
   patchSendButtonLightBlue();
+  patchHideVoiceModeWhenDisabled();
   patchAppConfig();
   patchCompactMobileUI();
   patchReactNativeMinIos();
