@@ -157,6 +157,25 @@ class DoubaoSession implements LiveAsrSession {
     private readonly callbacks: LiveAsrSessionCallbacks,
   ) {}
 
+  /** Detach every native callback so a late native event cannot re-enter a dead session. */
+  private detachWs(): void {
+    const ws = this.ws;
+    if (!ws) return;
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onerror = null;
+    ws.onclose = null;
+  }
+
+  private closeAndDetach(reason: string): void {
+    this.detachWs();
+    try {
+      this.ws?.close(1000, reason);
+    } catch {
+      // ignore close failures after a completed / cancelled session
+    }
+  }
+
   async connect(): Promise<void> {
     const headers: Record<string, string> = {
       "X-Api-Key": this.settings.apiKey,
@@ -183,6 +202,10 @@ class DoubaoSession implements LiveAsrSession {
     opened.catch(() => undefined);
 
     ws.onopen = () => {
+      if (this.cancelled) {
+        this.closeAndDetach("cancel");
+        return;
+      }
       this.opened = true;
       try {
         ws.send(encodeFirstFrame());
@@ -190,7 +213,8 @@ class DoubaoSession implements LiveAsrSession {
         this.callbacks.onError(error instanceof Error ? error : new Error(String(error)));
       }
       resolveOpen?.();
-      this.drain(false);
+      // finish() may have run before the handshake completed; send its tail frame now.
+      this.drain(this.finished);
     };
     ws.onmessage = (event: { data: unknown }) => this.onMessage(event.data);
     ws.onerror = () => {
@@ -207,10 +231,22 @@ class DoubaoSession implements LiveAsrSession {
       this.resolveFinal(this.lastText);
     };
 
+    let connectTimer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
     const timeout = new Promise<never>((_resolve, reject) => {
-      setTimeout(() => reject(new Error("实时听写连接超时")), CONNECT_TIMEOUT_MS);
+      connectTimer = setTimeout(() => {
+        timedOut = true;
+        reject(new Error("实时听写连接超时"));
+      }, CONNECT_TIMEOUT_MS);
     });
-    await Promise.race([opened, timeout]);
+    try {
+      await Promise.race([opened, timeout]);
+    } catch (error) {
+      if (timedOut) this.closeAndDetach("timeout");
+      throw error;
+    } finally {
+      if (connectTimer !== undefined) clearTimeout(connectTimer);
+    }
   }
 
   pushPcm16(chunk: Uint8Array): void {
@@ -226,26 +262,24 @@ class DoubaoSession implements LiveAsrSession {
     if (this.cancelled || this.finished) return this.lastText;
     this.finished = true;
     this.drain(true);
+    let finishTimer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<string>((resolve) => {
-      setTimeout(() => resolve(this.lastText), FINISH_TIMEOUT_MS);
+      finishTimer = setTimeout(() => resolve(this.lastText), FINISH_TIMEOUT_MS);
     });
-    const final = await Promise.race([this.waitFinal(), timeout]);
+    let final: string;
     try {
-      this.ws?.close(1000, "done");
-    } catch {
-      // ignore close failures after a completed session
+      final = await Promise.race([this.waitFinal(), timeout]);
+    } finally {
+      if (finishTimer !== undefined) clearTimeout(finishTimer);
     }
+    this.closeAndDetach("done");
     return final || this.lastText;
   }
 
   cancel(): void {
     if (this.cancelled) return;
     this.cancelled = true;
-    try {
-      this.ws?.close(1000, "cancel");
-    } catch {
-      // ignore close failures
-    }
+    this.closeAndDetach("cancel");
     this.resolveFinal(this.lastText);
   }
 
@@ -264,9 +298,14 @@ class DoubaoSession implements LiveAsrSession {
   }
 
   private sendAudio(pcm: Uint8Array, last: boolean): void {
-    if (!this.ws) return;
-    this.ws.send(encodeAudioFrame(pcm, this.seq, last));
-    this.seq += 1;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(encodeAudioFrame(pcm, this.seq, last));
+      this.seq += 1;
+    } catch (error) {
+      // A native send failure must never escape into a native callback.
+      this.callbacks.onError(error instanceof Error ? error : new Error(String(error)));
+    }
   }
 
   private onMessage(raw: unknown): void {

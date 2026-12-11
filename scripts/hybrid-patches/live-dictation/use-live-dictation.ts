@@ -42,6 +42,10 @@ export function useLiveDictation({
 
   const activeRef = useRef(false);
   const sessionRef = useRef<LiveAsrSession | null>(null);
+  // R24: each start() gets a unique run id; late callbacks from an older run are dropped.
+  const runIdRef = useRef(0);
+  // Session handed to finish() on stop(); cancelled if a new run starts before it resolves.
+  const finishingRef = useRef<LiveAsrSession | null>(null);
   const stopRef = useRef<() => void>(() => undefined);
   const cancelRef = useRef<() => void>(() => undefined);
   const noiseFloorRef = useRef(0);
@@ -112,12 +116,18 @@ export function useLiveDictation({
     sessionRef.current = null;
     void audio.stop().catch(() => undefined);
     if (!session) return;
+    const runId = runIdRef.current;
+    finishingRef.current = session;
     void session
       .finish()
       .then((finalText) => {
+        if (runId !== runIdRef.current) return;
+        if (finishingRef.current === session) finishingRef.current = null;
         if (finalText) callbacksRef.current.onFinish(finalText);
       })
       .catch((error: unknown) => {
+        if (runId !== runIdRef.current) return;
+        if (finishingRef.current === session) finishingRef.current = null;
         callbacksRef.current.onError(
           error instanceof Error ? error : new Error(String(error)),
         );
@@ -126,6 +136,9 @@ export function useLiveDictation({
 
   const cancel = useCallback(() => {
     if (!activeRef.current && !sessionRef.current) return;
+    // Invalidate this run so a pending finish()/partial result can never land later.
+    runIdRef.current += 1;
+    finishingRef.current = null;
     activeRef.current = false;
     setIsActive(false);
     setVolume(0);
@@ -140,6 +153,15 @@ export function useLiveDictation({
 
   const start = useCallback(() => {
     if (activeRef.current || !isAvailable || !provider) return;
+    // A previous stop() may still be draining its finish() promise; cancel it before
+    // its callbacks can touch the new run's session ref.
+    const finishing = finishingRef.current;
+    if (finishing) {
+      finishingRef.current = null;
+      finishing.cancel();
+    }
+    runIdRef.current += 1;
+    const runId = runIdRef.current;
     activeRef.current = true;
     setIsActive(true);
     setVolume(0);
@@ -152,13 +174,14 @@ export function useLiveDictation({
     // Report at most one error per session (ws onerror + connect rejection would double-toast).
     let errorReported = false;
     const reportError = (error: unknown) => {
-      if (errorReported) return;
+      if (runId !== runIdRef.current || errorReported) return;
       errorReported = true;
       callbacksRef.current.onError(error instanceof Error ? error : new Error(String(error)));
       cancelRef.current();
     };
     const callbacks: LiveAsrSessionCallbacks = {
       onPartial: (text) => {
+        if (runId !== runIdRef.current) return;
         // Recognised text proves the user is speaking even if the RMS gate missed it.
         if (text) speechDetectedRef.current = true;
         callbacksRef.current.onText(text);
@@ -169,7 +192,15 @@ export function useLiveDictation({
     sessionRef.current = session;
     void session.connect().catch(reportError);
     // Start the microphone in parallel; PCM arriving before the socket opens is buffered.
-    void audio.start().catch(reportError);
+    void audio
+      .start()
+      .then(() => {
+        // start() may resolve after stop()/cancel() already requested the mic to stop.
+        if (runId !== runIdRef.current || !activeRef.current) {
+          void audio.stop().catch(() => undefined);
+        }
+      })
+      .catch(reportError);
   }, [audio, isAvailable, provider, providerSettings]);
 
   useEffect(() => {

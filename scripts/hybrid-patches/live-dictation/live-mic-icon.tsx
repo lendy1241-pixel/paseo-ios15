@@ -4,7 +4,6 @@ import { StyleSheet as RNStyleSheet, View } from "react-native";
 import Animated, {
   cancelAnimation,
   Easing,
-  Keyframe,
   useAnimatedStyle,
   useSharedValue,
   withRepeat,
@@ -27,11 +26,6 @@ const popStyles = RNStyleSheet.create({
     backgroundColor: "#ffffff",
   },
 });
-
-const DISC_EXITING = new Keyframe({
-  0: { opacity: 1, transform: [{ scale: 1 }] },
-  100: { opacity: 0, transform: [{ scale: 0.6 }], easing: Easing.in(Easing.cubic) },
-}).duration(180);
 
 /** Recording-state mic: light-blue disc with four white bars that follow the voice volume. */
 export function LiveMicIcon({ volume }: { volume: number }) {
@@ -93,7 +87,7 @@ export function LiveMicIcon({ volume }: { volume: number }) {
   }));
 
   return (
-    <Animated.View style={[popStyles.root, discAnimated]} exiting={DISC_EXITING}>
+    <Animated.View style={[popStyles.root, discAnimated]}>
       <View style={styles.disc} accessibilityLabel="实时听写中" testID="live-mic-recording">
         <Animated.View style={[popStyles.bar, firstBar]} />
         <Animated.View style={[popStyles.bar, secondBar]} />

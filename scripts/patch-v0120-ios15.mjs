@@ -7,12 +7,16 @@ const HYBRID_PATCHES_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)
 
 // R23: every motion-feedback sub-patch is independently switchable.
 const MOTION_FEEDBACK = {
-  buttons: true,
+  // R24: off — the outer scale wrapper broke absolutely positioned buttons (composer fullscreen icon).
+  buttons: false,
+  // R24: split out of `composer` so the pills can keep only a press-in haptic, no scale wrapper.
+  composerPills: true,
   composer: true,
   sidebarHaptic: true,
   switchSpring: true,
   settingsSlide: true,
-  panelSpring: true,
+  // R24: off — spring/velocity transcode was the crash source; restore upstream withTiming.
+  panelSpring: false,
   sendBubble: true,
   menuEasing: true,
 };
@@ -5490,6 +5494,50 @@ import { LiveMicIcon } from "@/live-dictation/live-mic-icon";`,
     ]);`,
         "send deps include live state",
       ],
+      [
+        `    const handleQueueMessage = useCallback(
+      () =>
+        queueMessageImpl({
+          value: textInputRef.current?.getText() ?? valueRef.current,
+          attachments,
+          cwd,
+          onQueue,
+          replaceText,
+          onMinimizeHeight: minimizeInputHeight,
+          exitFullscreen,
+        }),
+      [attachments, cwd, onQueue, replaceText, minimizeInputHeight, exitFullscreen],
+    );`,
+        `    const handleQueueMessage = useCallback(
+      () => {
+        // [paseo-ios15] live dictation: drop late results, queue what is in the box right now.
+        if (live.isActive) {
+          live.cancel();
+        }
+        liveSessionRef.current = null;
+        queueMessageImpl({
+          value: textInputRef.current?.getText() ?? valueRef.current,
+          attachments,
+          cwd,
+          onQueue,
+          replaceText,
+          onMinimizeHeight: minimizeInputHeight,
+          exitFullscreen,
+        });
+      },
+      [
+        attachments,
+        cwd,
+        onQueue,
+        replaceText,
+        minimizeInputHeight,
+        exitFullscreen,
+        live.cancel,
+        live.isActive,
+      ],
+    );`,
+        "queue cancels live dictation",
+      ],
     ],
     "live dictation"
   );
@@ -5783,79 +5831,61 @@ import { PressScaleView, usePressScale } from "@/motion/press-scale";`,
     );
   }
 
-  // A2 + v2 supplement: composer inputs, send and trailing action.
-  if (enabled("composer")) {
+  // R24: composer pills kept upstream layout — no outer scale wrapper (that broke the
+  // absolutely positioned fullscreen icon). Only a JS-thread press-in haptic remains, and
+  // the caller's onPressIn/onPressOut are chained, never overwritten.
+  if (enabled("composerPills")) {
     patchStrictFile(
       path.join(srcRoot, "composer", "agent-controls", "control.tsx"),
       "// [paseo-ios15] motion feedback: agent control press scale",
       [
         [
-          `import { Text, View, type PressableStateCallbackType } from "react-native";`,
-          `import {
-  StyleSheet as RNStyleSheet,
-  Text,
-  View,
-  type PressableStateCallbackType,
-} from "react-native";`,
-          "static RN StyleSheet import",
-        ],
-        [
           `import { StyleSheet } from "react-native-unistyles";`,
           `import { StyleSheet } from "react-native-unistyles";
 // [paseo-ios15] motion feedback: agent control press scale
-import { PressScaleView, usePressScale } from "@/motion/press-scale";`,
+import { usePressScale } from "@/motion/press-scale";`,
           "motion import",
-        ],
-        [
-          `export const AgentControlTrigger = forwardRef<View, AgentControlTriggerProps>(`,
-          `// [paseo-ios15] motion feedback: standalone static style for the wrapper.
-const PRESS_WRAPPER = RNStyleSheet.create({ root: { flexShrink: 1 } }).root;
-
-export const AgentControlTrigger = forwardRef<View, AgentControlTriggerProps>(`,
-          "static wrapper style",
         ],
         [
           `    const { glyphs } = useComposerControlLayout();`,
           `    const { glyphs } = useComposerControlLayout();
     const press = usePressScale(0.96, true, Boolean(disabled));`,
-          "press scale hook",
+          "press-in hook",
         ],
         [
           `    return (
-      <ComboboxTrigger
-        {...triggerProps}
-        ref={ref}
-        collapsable={false}
-        disabled={disabled}
-        onPress={onPress}`,
-          `    return (
-      <PressScaleView style={[PRESS_WRAPPER, press.animatedStyle]}>
       <ComboboxTrigger
         {...triggerProps}
         ref={ref}
         collapsable={false}
         disabled={disabled}
         onPress={onPress}
-        onPressIn={press.onPressIn}
-        onPressOut={press.onPressOut}`,
-          "wrapper and handlers",
-        ],
-        [
-          `      </ComboboxTrigger>
-    );
-  },
-);`,
-          `      </ComboboxTrigger>
-      </PressScaleView>
-    );
-  },
-);`,
-          "close animated wrapper",
+        style={triggerStyle}`,
+          `    return (
+      <ComboboxTrigger
+        {...triggerProps}
+        ref={ref}
+        collapsable={false}
+        disabled={disabled}
+        onPress={onPress}
+        onPressIn={(event) => {
+          triggerProps.onPressIn?.(event);
+          press.onPressIn();
+        }}
+        onPressOut={(event) => {
+          triggerProps.onPressOut?.(event);
+          press.onPressOut();
+        }}
+        style={triggerStyle}`,
+          "chained press-in/out handlers",
         ],
       ],
       "motion composer: agent control pills",
     );
+  }
 
+  // A2 + v2 supplement: composer inputs, send and trailing action.
+  if (enabled("composer")) {
     patchStrictFile(
       path.join(srcRoot, "composer", "input", "input.tsx"),
       "// [paseo-ios15] motion feedback: composer",
@@ -6251,6 +6281,7 @@ const PANEL_SPRING = {
           `// [paseo-ios15] motion feedback: panel gesture velocity
 const PANEL_GESTURE_VELOCITY_CLAMP = 8;
 function panelGestureVelocity(velocityX: number, width: number): number {
+  "worklet";
   const normalized = -velocityX / width;
   return Math.max(-PANEL_GESTURE_VELOCITY_CLAMP, Math.min(PANEL_GESTURE_VELOCITY_CLAMP, normalized));
 }
@@ -6446,7 +6477,7 @@ const SHEET_ANIMATION_CONFIGS = {
           `      stackBehavior={presentation}
       backdropComponent={backdropOpacity === undefined ? undefined : renderBackdrop}`,
           `      stackBehavior={presentation}
-      animationConfigs={SHEET_ANIMATION_CONFIGS}
+      animationConfigs={bottomSheetProps.animationConfigs ?? SHEET_ANIMATION_CONFIGS}
       backdropComponent={backdropOpacity === undefined ? undefined : renderBackdrop}`,
           "sheet animation config",
         ],
