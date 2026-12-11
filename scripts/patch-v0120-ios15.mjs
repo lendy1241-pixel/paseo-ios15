@@ -4171,10 +4171,10 @@ function patchSendButtonLightBlue() {
   );
 }
 
-// R19: "晴空" — UI-only redesign on top of R18. Gated by ENABLE_SKY_REDESIGN so A/B verification
-// can disable it without touching any existing patch. Every sub-patch is strict: a missing anchor
-// throws instead of WARN-skipping, and each file carries a marker for idempotent re-runs.
-const ENABLE_SKY_REDESIGN = true;
+// R19: "晴空" — UI-only redesign on top of R18. R20 turned the visual redesign off; the two
+// style-independent sub-patches (press feedback + 120Hz) moved into patchPressFeedbackAnd120Hz().
+// Kept as a flag so the sky function stays a no-op without removing its strict patch code.
+const ENABLE_SKY_REDESIGN = false;
 
 function patchSkyRedesign() {
   if (!ENABLE_SKY_REDESIGN) {
@@ -4449,8 +4449,14 @@ type EdgeFadeBackdrop = "surface0" | "surfaceWorkspace" | "surface3" | "userBubb
     ],
     "[sky] user-message fade"
   );
+}
 
-  // 5. Composer: floating card shadow + press feedback (src/composer/input/input.tsx).
+// R20: press feedback and 120Hz are style-independent, so they apply unconditionally. Anchors and
+// the "[paseo-ios15] sky redesign" marker stay identical to R19 so re-runs remain idempotent.
+function patchPressFeedbackAnd120Hz() {
+  const srcRoot = path.join(appDir, "src");
+
+  // Composer: press feedback + floating card shadow (src/composer/input/input.tsx).
   patchStrictFile(
     path.join(srcRoot, "composer", "input", "input.tsx"),
     "[paseo-ios15] sky redesign",
@@ -4521,7 +4527,7 @@ function VoiceButtonTooltip({`,
     "[sky] composer shadow + press feedback"
   );
 
-  // 6. 120Hz on iPhone 13 Pro (packages/app/app.config.js).
+  // 120Hz on iPhone 13 Pro (packages/app/app.config.js).
   patchStrictFile(
     path.join(appDir, "app.config.js"),
     "[paseo-ios15] sky redesign",
@@ -4535,6 +4541,532 @@ function VoiceButtonTooltip({`,
       ],
     ],
     "[sky] 120Hz infoPlist"
+  );
+}
+
+// R20: "墨" (Ink & Glass) — UI-only redesign. Gated by ENABLE_INK_REDESIGN; every sub-patch is
+// strict (missing anchor throws) and carries the "[paseo-ios15] ink redesign" marker for idempotency.
+const ENABLE_INK_REDESIGN = true;
+
+function patchInkRedesign() {
+  if (!ENABLE_INK_REDESIGN) {
+    console.log("[ink] disabled");
+    return;
+  }
+  const srcRoot = path.join(appDir, "src");
+
+  // 1. Theme tokens + user-bubble color helpers (src/styles/theme.ts).
+  patchStrictFile(
+    path.join(srcRoot, "styles", "theme.ts"),
+    "[paseo-ios15] ink redesign",
+    [
+      [
+        `const lightSemanticColors = buildLightSemanticColors({
+  surface0: "#ffffff",
+  surface1: "#fafafa",
+  surface2: "#f4f4f5",
+  surface3: "#e4e4e7",
+  surface4: "#d4d4d8",
+  surfaceSidebar: "#f4f4f5",
+  foreground: "#1a1a1e",
+  foregroundMuted: "#71717a",
+  foregroundExtraMuted: "#a1a1aa",
+  border: "#e4e4e7",
+  borderAccent: "#ececf1",
+  accent: "#20744A",
+  accentBright: "#239956",
+  accentForeground: "#ffffff",
+  primary: "#18181b",
+  primaryForeground: "#fafafa",
+  destructive: "#b04138",
+  terminalBlack: "#1a1a1e",
+  terminalBrightBlack: "#3f3f46",
+});`,
+        `// [paseo-ios15] ink redesign: light semantic colors
+const lightSemanticColors = buildLightSemanticColors({
+  surface0: "#FAFAFA",
+  surface1: "#FFFFFF",
+  surface2: "#F2F2F2",
+  surface3: "#E8E8E8",
+  surface4: "#D4D4D4",
+  surfaceSidebar: "#F5F5F5",
+  surfaceSidebarSelected: "#E0E0E0",
+  foregroundSidebarSelected: "#0A0A0A",
+  foreground: "#0A0A0A",
+  foregroundMuted: "#6B6B6B",
+  foregroundExtraMuted: "#A3A3A3",
+  border: "#EBEBEB",
+  borderAccent: "#E3E3E3",
+  accent: "#0A0A0A",
+  accentBright: "#2563EB",
+  accentForeground: "#FFFFFF",
+  primary: "#0A0A0A",
+  primaryForeground: "#FAFAFA",
+  destructive: "#b04138",
+  terminalBlack: "#1a1a1e",
+  terminalBrightBlack: "#3f3f46",
+});`,
+        "light semantic colors (ink)",
+      ],
+      [
+        `const paseoDarkColors = buildDarkSemanticColors({
+  surface0: "#181B1A",
+  surface1: "#1E2120",
+  surface2: "#272A29",
+  surface3: "#434645",
+  surface4: "#595B5B",
+  surfaceSidebar: "#141716",
+  foregroundMuted: "#A1A5A4",
+  foregroundExtraMuted: "#717574",
+  border: "#252B2A",
+  borderAccent: "#2F3534",
+  accent: "#20744A",
+  accentBright: "#7ccba0",
+  destructive: "#c64f43", // warm red, hue ~7 — reads as red (not pink) against the green tint
+  terminalBlack: "#141716",
+  terminalBrightBlack: "#434645",
+});`,
+        `const paseoDarkColors = buildDarkSemanticColors({
+  surface0: "#0A0A0A",
+  surface1: "#141414",
+  surface2: "#1C1C1C",
+  surface3: "#2A2A2A",
+  surface4: "#3A3A3A",
+  surfaceSidebar: "#050505",
+  surfaceSidebarSelected: "#1F1F1F",
+  foregroundSidebarSelected: "#FAFAFA",
+  foregroundMuted: "#A3A3A3",
+  foregroundExtraMuted: "#6B6B6B",
+  border: "#1F1F1F",
+  borderAccent: "#262626",
+  accent: "#FAFAFA",
+  accentBright: "#60A5FA",
+  accentForeground: "#0A0A0A",
+  destructive: "#c64f43", // warm red, hue ~7 — reads as red (not pink) against the green tint
+  terminalBlack: "#050505",
+  terminalBrightBlack: "#3A3A3A",
+});`,
+        "default dark semantic colors (ink)",
+      ],
+      [
+        `export const BORDER_RADIUS = {
+  none: 0,
+  sm: 2,
+  base: 4,
+  md: 6,
+  lg: 8,
+  xl: 12,
+  "2xl": 16,
+  full: 9999,
+} as const;`,
+        `// [paseo-ios15] ink redesign: border radius
+export const BORDER_RADIUS = {
+  none: 0,
+  sm: 2,
+  base: 4,
+  md: 6,
+  lg: 12,
+  xl: 16,
+  "2xl": 22,
+  full: 9999,
+} as const;`,
+        "border radius (ink)",
+      ],
+      [
+        `const lightShadow = {
+  sm: {
+    shadowColor: "rgba(0, 0, 0, 0.08)",
+    shadowOffset: { width: 0, height: 2 },
+    shadowRadius: 8,
+    elevation: 2,
+  },
+  md: {
+    shadowColor: "rgba(0, 0, 0, 0.04)",
+    shadowOffset: { width: 0, height: 4 },
+    shadowRadius: 16,
+    elevation: 4,
+  },`,
+        `const lightShadow = {
+  sm: {
+    shadowColor: "rgba(0, 0, 0, 0.06)",
+    shadowOffset: { width: 0, height: 1 },
+    shadowRadius: 3,
+    elevation: 2,
+  },
+  md: {
+    shadowColor: "rgba(0, 0, 0, 0.10)",
+    shadowOffset: { width: 0, height: 8 },
+    shadowRadius: 24,
+    elevation: 4,
+  },`,
+        "light shadow sm/md (ink)",
+      ],
+      [
+        `    name: "dark",
+    group: "primary",
+    unistylesName: "dark",
+    theme: darkTheme,
+    swatch: "#2D8B62",`,
+        `    name: "dark",
+    group: "primary",
+    unistylesName: "dark",
+    theme: darkTheme,
+    swatch: "#0A0A0A",`,
+        "dark theme swatch (ink)",
+      ],
+      [
+        `export function getNextThemePreference(current: ThemePreference): ThemePreference {
+  const currentIndex = THEME_OPTIONS.findIndex((option) => option.name === current);
+  const nextIndex = (currentIndex + 1) % THEME_OPTIONS.length;
+  return THEME_OPTIONS[nextIndex]?.name ?? THEME_OPTIONS[0].name;
+}`,
+        `export function getNextThemePreference(current: ThemePreference): ThemePreference {
+  const currentIndex = THEME_OPTIONS.findIndex((option) => option.name === current);
+  const nextIndex = (currentIndex + 1) % THEME_OPTIONS.length;
+  return THEME_OPTIONS[nextIndex]?.name ?? THEME_OPTIONS[0].name;
+}
+
+// [paseo-ios15] ink redesign: user bubble color helpers
+export function inkUserBubbleColor(theme: { colorScheme: "light" | "dark"; colors: { surface0: string; surface3: string } }): string {
+  if (theme.colorScheme === "light") return "#0A0A0A";
+  if (theme.colors.surface0 === "#0A0A0A") return "#F5F5F5"; // 仅默认 dark
+  return theme.colors.surface3;
+}
+export function inkUserBubbleTextColor(theme: { colorScheme: "light" | "dark"; colors: { surface0: string; foreground: string } }): string {
+  if (theme.colorScheme === "light") return "#FAFAFA";
+  if (theme.colors.surface0 === "#0A0A0A") return "#0A0A0A";
+  return theme.colors.foreground;
+}`,
+        "inkUserBubbleColor / inkUserBubbleTextColor helpers",
+      ],
+    ],
+    "[ink] theme tokens"
+  );
+
+  // 2. User message bubble (src/components/message.tsx).
+  patchStrictFile(
+    path.join(srcRoot, "components", "message.tsx"),
+    "[paseo-ios15] ink redesign",
+    [
+      [
+        `import { ICON_SIZE, type Theme } from "@/styles/theme";`,
+        `import { ICON_SIZE, inkUserBubbleColor, inkUserBubbleTextColor, type Theme } from "@/styles/theme";`,
+        "message.tsx ink bubble color imports",
+      ],
+      [
+        `  bubble: {
+    backgroundColor: theme.colors.surface3,
+    borderRadius: theme.borderRadius["2xl"],
+    borderTopRightRadius: theme.borderRadius.sm,
+    paddingHorizontal: theme.spacing[4],
+    paddingVertical: theme.spacing[4],
+    minWidth: 0,
+    flexShrink: 1,
+  },`,
+        `  // [paseo-ios15] ink redesign: user bubble
+  bubble: {
+    backgroundColor: inkUserBubbleColor(theme),
+    borderRadius: theme.borderRadius["2xl"],
+    borderTopRightRadius: 6,
+    paddingHorizontal: theme.spacing[3.5],
+    paddingVertical: theme.spacing[3],
+    minWidth: 0,
+    flexShrink: 1,
+  },`,
+        "user bubble style (ink)",
+      ],
+      [
+        `  text: {
+    color: theme.colors.foreground,
+    fontSize: theme.fontSize.content,
+    ...(isWeb`,
+        `  text: {
+    color: inkUserBubbleTextColor(theme),
+    fontSize: theme.fontSize.content,
+    lineHeight: Math.round(theme.fontSize.content * 1.5),
+    ...(isWeb`,
+        "user bubble text color + line height (ink)",
+      ],
+    ],
+    "[ink] user bubble"
+  );
+
+  // 3. EdgeFade backdrop for the user bubble (src/components/ui/edge-fade.tsx).
+  patchStrictFile(
+    path.join(srcRoot, "components", "ui", "edge-fade.tsx"),
+    "[paseo-ios15] ink redesign",
+    [
+      [
+        `import type { Theme } from "@/styles/theme";`,
+        `import { inkUserBubbleColor, type Theme } from "@/styles/theme";`,
+        "edge-fade.tsx inkUserBubbleColor import",
+      ],
+      [
+        `type EdgeFadeBackdrop = "surface0" | "surfaceWorkspace" | "surface3";`,
+        `// [paseo-ios15] ink redesign: userBubble backdrop
+type EdgeFadeBackdrop = "surface0" | "surfaceWorkspace" | "surface3" | "userBubble";`,
+        "EdgeFadeBackdrop userBubble variant (ink)",
+      ],
+      [
+        `  surfaceWorkspace: (theme) => ({ color: theme.colors.surfaceWorkspace }),
+};`,
+        `  surfaceWorkspace: (theme) => ({ color: theme.colors.surfaceWorkspace }),
+  userBubble: (theme) => ({ color: inkUserBubbleColor(theme) }),
+};`,
+        "userBubble backdrop color mapping (ink)",
+      ],
+    ],
+    "[ink] edge-fade backdrop"
+  );
+
+  // 4. Long-message fade + expand control on the black bubble (src/components/user-message/index.tsx).
+  patchStrictFile(
+    path.join(srcRoot, "components", "user-message", "index.tsx"),
+    "[paseo-ios15] ink redesign",
+    [
+      [
+        `import { EdgeFade } from "@/components/ui/edge-fade";`,
+        `import { EdgeFade } from "@/components/ui/edge-fade";
+import { inkUserBubbleTextColor } from "@/styles/theme";`,
+        "user-message inkUserBubbleTextColor import",
+      ],
+      [
+        `          <EdgeFade edge="bottom" solidFraction={0} backdrop="surface3" style={styles.fade} />`,
+        // No JSX comment here: this element sits inside `cond ? ( ... ) : null`, where a
+        // sibling `{/* */}` would be a syntax error. The "userBubble" backdrop is the marker.
+        `          <EdgeFade edge="bottom" solidFraction={0} backdrop="userBubble" style={styles.fade} />`,
+        "MessagePreview fade backdrop (ink)",
+      ],
+      [
+        `          style={[styles.toggle, expanded && styles.expandedToggle]}
+          accessibilityState={accessibilityState}`,
+        `          style={[styles.toggle, expanded && styles.expandedToggle]}
+          textStyle={styles.toggleText}
+          accessibilityState={accessibilityState}`,
+        "expand toggle textStyle (ink)",
+      ],
+      [
+        `  toggle: { alignSelf: "flex-start", paddingHorizontal: 0, minHeight: 0, borderWidth: 0 },
+  expandedToggle:`,
+        `  toggle: { alignSelf: "flex-start", paddingHorizontal: 0, minHeight: 0, borderWidth: 0 },
+  // [paseo-ios15] ink redesign: expand control stays legible on the black user bubble
+  toggleText: { color: inkUserBubbleTextColor(theme), opacity: 0.8 },
+  expandedToggle:`,
+        "toggleText style (ink)",
+      ],
+    ],
+    "[ink] user-message fade"
+  );
+
+  // 5. Send button -> black/white, overriding patchSendButtonLightBlue (src/composer/input/input.tsx).
+  patchStrictFile(
+    path.join(srcRoot, "composer", "input", "input.tsx"),
+    "[paseo-ios15] ink redesign",
+    [
+      [
+        `  // [paseo-ios15] send button light blue
+  sendButtonDisc: {
+    width: TOOLBAR_DISC_SIZE,
+    height: TOOLBAR_DISC_SIZE,
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: "#38BDF8",`,
+        `  // [paseo-ios15] send button light blue
+  // [paseo-ios15] ink redesign
+  sendButtonDisc: {
+    width: TOOLBAR_DISC_SIZE,
+    height: TOOLBAR_DISC_SIZE,
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: theme.colors.accent,`,
+        "sendButtonDisc background (ink)",
+      ],
+      [
+        `  sendButtonDiscLabeled: {
+    minWidth: TOOLBAR_DISC_SIZE,
+    height: TOOLBAR_DISC_SIZE,
+    paddingHorizontal: theme.spacing[3],
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: "#38BDF8",`,
+        `  sendButtonDiscLabeled: {
+    minWidth: TOOLBAR_DISC_SIZE,
+    height: TOOLBAR_DISC_SIZE,
+    paddingHorizontal: theme.spacing[3],
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: theme.colors.accent,`,
+        "sendButtonDiscLabeled background (ink)",
+      ],
+      [
+        `  sendButtonLabel: {
+    fontSize: theme.fontSize.base,
+    fontWeight: theme.fontWeight.medium,
+    color: "#FFFFFF",`,
+        `  sendButtonLabel: {
+    fontSize: theme.fontSize.base,
+    fontWeight: theme.fontWeight.medium,
+    color: theme.colors.accentForeground,`,
+        "sendButtonLabel color (ink)",
+      ],
+      [
+        `const iconAccentForegroundMapping = (theme: Theme) => ({ color: "#FFFFFF" });`,
+        `const iconAccentForegroundMapping = (theme: Theme) => ({ color: theme.colors.accentForeground });`,
+        "iconAccentForegroundMapping color (ink)",
+      ],
+    ],
+    "[ink] send button"
+  );
+
+  // 6. Markdown typography (src/components/markdown/styles.ts).
+  patchStrictFile(
+    path.join(srcRoot, "components", "markdown", "styles.ts"),
+    "[paseo-ios15] ink redesign",
+    [
+      [
+        `  const paragraph = {
+    fontSize,
+    fontFamily: theme.fontFamily.ui,
+    lineHeight: Math.round(fontSize * 1.4),`,
+        `  // [paseo-ios15] ink redesign: airier vertical rhythm
+  const paragraph = {
+    fontSize,
+    fontFamily: theme.fontFamily.ui,
+    lineHeight: Math.round(fontSize * 1.6),`,
+        "paragraph line height (ink)",
+      ],
+      [
+        `  const heading = (scale: number) => ({
+    ...paragraph,
+    fontSize: Math.round(fontSize * scale),
+    lineHeight: Math.round(fontSize * scale * 1.3),`,
+        `  const heading = (scale: number) => ({
+    ...paragraph,
+    fontSize: Math.round(fontSize * scale),
+    lineHeight: Math.round(fontSize * scale * 1.25),`,
+        "heading line height (ink)",
+      ],
+      [
+        `      h1: heading(1.6),
+      h2: heading(1.4),
+      h3: heading(1.2),`,
+        `      h1: heading(1.5),
+      h2: heading(1.3),
+      h3: heading(1.15),`,
+        "heading scales (ink)",
+      ],
+      [
+        `        bulletColor: theme.colors.foregroundMuted,
+        markerColor: theme.colors.foregroundMuted,`,
+        `        bulletColor: theme.colors.foreground,
+        markerColor: theme.colors.foreground,`,
+        "list bullet/marker colors (ink)",
+      ],
+      [
+        `        backgroundColor: theme.colors.surface1,
+        borderColor: theme.colors.surface2,
+        borderWidth: 3,
+        padding: 12,`,
+        `        backgroundColor: "transparent",
+        borderColor: theme.colors.surface4,
+        borderWidth: 2,
+        padding: 4,`,
+        "blockquote surface (ink)",
+      ],
+      [
+        `        backgroundColor: theme.colors.surface2,
+        borderColor: "transparent",
+      },
+      codeBlock: {`,
+        `        backgroundColor: theme.colors.surface2,
+        borderColor: theme.colors.borderAccent,
+      },
+      codeBlock: {`,
+        "inline code border (ink)",
+      ],
+      [
+        `        backgroundColor: theme.colors.surface2,
+        borderColor: theme.colors.border,
+        borderRadius: 8,
+        padding: 12,`,
+        `        backgroundColor: theme.colors.surface1,
+        borderColor: theme.colors.borderAccent,
+        borderRadius: 14,
+        padding: 14,`,
+        "code block surface (ink)",
+      ],
+    ],
+    "[ink] markdown typography"
+  );
+
+  // 7. Composer pills -> capsule (src/composer/pill-styles.ts). No shadow: the track's horizontal
+  // ScrollView would clip it.
+  patchStrictFile(
+    path.join(srcRoot, "composer", "pill-styles.ts"),
+    "[paseo-ios15] ink redesign",
+    [
+      [
+        `    // Match the composer's 16px tangent point. The 32px floor prevents short labels from
+    // clamping the radius and pulling the point where the curve meets the straight edge inward.
+    borderRadius: theme.borderRadius["2xl"],`,
+        `    // [paseo-ios15] ink redesign: capsule pill
+    // Match the composer's 16px tangent point. The 32px floor prevents short labels from
+    // clamping the radius and pulling the point where the curve meets the straight edge inward.
+    borderRadius: theme.borderRadius.full,`,
+        "composer pill borderRadius full (ink)",
+      ],
+      [
+        `  label: {
+    fontSize: theme.fontSize.sm,
+    color: theme.colors.foregroundMuted,
+  },`,
+        `  label: {
+    fontSize: theme.fontSize.sm,
+    fontWeight: theme.fontWeight.medium,
+    color: theme.colors.foregroundMuted,
+  },`,
+        "composer pill label weight (ink)",
+      ],
+    ],
+    "[ink] composer pill"
+  );
+
+  // 8. Header title weight (src/components/headers/compact-header.tsx).
+  patchStrictFile(
+    path.join(srcRoot, "components", "headers", "compact-header.tsx"),
+    "[paseo-ios15] ink redesign",
+    [
+      [
+        `  title: {
+    fontSize: theme.fontSize.base,
+    fontWeight: theme.fontWeight.medium,
+    color: theme.colors.foreground,
+    textAlign: "left",
+  },`,
+        `  // [paseo-ios15] ink redesign: weightier header title
+  title: {
+    fontSize: theme.fontSize.base,
+    fontWeight: theme.fontWeight.semibold,
+    letterSpacing: -0.2,
+    color: theme.colors.foreground,
+    textAlign: "left",
+  },`,
+        "compact header title (ink)",
+      ],
+      [
+        `  singleLineTitle: {
+    fontSize: theme.fontSize.lg,
+    fontWeight: theme.fontWeight.medium,
+    color: theme.colors.foreground,
+    textAlign: "left",
+  },`,
+        `  singleLineTitle: {
+    fontSize: theme.fontSize.lg,
+    fontWeight: theme.fontWeight.semibold,
+    letterSpacing: -0.2,
+    color: theme.colors.foreground,
+    textAlign: "left",
+  },`,
+        "compact header singleLineTitle (ink)",
+      ],
+    ],
+    "[ink] compact header title"
   );
 }
 
@@ -4616,8 +5148,15 @@ function patchHideVoiceModeWhenDisabled() {
   );
 }
 
-if (process.env.PASEO_SKY_ONLY === "1") {
+if (process.env.PASEO_UI_ONLY === "1") {
+  patchSendButtonLightBlue();
+  patchHideVoiceModeWhenDisabled();
   patchSkyRedesign();
+  patchPressFeedbackAnd120Hz();
+  patchInkRedesign();
+} else if (process.env.PASEO_UI_TAIL === "1") {
+  patchAppConfig();
+  patchCompactMobileUI();
 } else if (stage === "pre-install") {
   patchPreInstallExpo54Hybrid();
 } else if (stage === "pre-prebuild") {
@@ -4630,6 +5169,8 @@ if (process.env.PASEO_SKY_ONLY === "1") {
   patchSendButtonLightBlue();
   patchHideVoiceModeWhenDisabled();
   patchSkyRedesign();
+  patchPressFeedbackAnd120Hz();
+  patchInkRedesign();
   patchAppConfig();
   patchCompactMobileUI();
   patchReactNativeMinIos();
