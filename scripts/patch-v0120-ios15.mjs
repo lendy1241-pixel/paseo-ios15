@@ -4546,7 +4546,7 @@ function VoiceButtonTooltip({`,
 
 // R20: "墨" (Ink & Glass) — UI-only redesign. Gated by ENABLE_INK_REDESIGN; every sub-patch is
 // strict (missing anchor throws) and carries the "[paseo-ios15] ink redesign" marker for idempotency.
-const ENABLE_INK_REDESIGN = true;
+const ENABLE_INK_REDESIGN = false;
 
 function patchInkRedesign() {
   if (!ENABLE_INK_REDESIGN) {
@@ -5148,12 +5148,346 @@ function patchHideVoiceModeWhenDisabled() {
   );
 }
 
+// R21: phone-side live dictation. Assets live in hybrid-patches/live-dictation and are copied
+// into packages/app/src/live-dictation. Nothing here touches the upstream dictation flow; when
+// the setting is off (the default) or no API key is saved, the mic behaves exactly like R18.
+function patchLiveDictation() {
+  const srcRoot = path.join(appDir, "src");
+  const patchRoot = path.join(HYBRID_PATCHES_DIR, "live-dictation");
+  if (!fs.existsSync(patchRoot)) {
+    throw new Error("[hybrid] Missing live dictation patch assets: " + patchRoot);
+  }
+  const destRoot = path.join(srcRoot, "live-dictation");
+  const copiedFiles = [
+    "providers/types.ts",
+    "providers/doubao.ts",
+    "providers/index.ts",
+    "settings.ts",
+    "use-live-dictation.ts",
+    "live-mic-icon.tsx",
+    "live-dictation-settings.tsx",
+  ];
+  fs.mkdirSync(destRoot, { recursive: true });
+  for (const rel of copiedFiles) {
+    const source = path.join(patchRoot, rel);
+    if (!fs.existsSync(source)) {
+      throw new Error("[hybrid] Missing live dictation patch asset: " + source);
+    }
+    const dest = path.join(destRoot, rel);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(source, dest);
+  }
+  console.log("[hybrid] Copied live dictation (" + copiedFiles.length + " file(s)) -> " + path.relative(repoDir, destRoot));
+
+  patchStrictFile(
+    path.join(srcRoot, "screens", "settings", "voice", "voice-page.tsx"),
+    "[paseo-ios15] live dictation",
+    [
+      [
+        `import { useHostRuntimeIsConnected } from "@/runtime/host-runtime";`,
+        `import { useHostRuntimeIsConnected } from "@/runtime/host-runtime";
+// [paseo-ios15] live dictation: local card, rendered even when the host is offline.
+import { LiveDictationSettingsCard } from "@/live-dictation/live-dictation-settings";`,
+        "live dictation settings import",
+      ],
+      [
+        `export function HostVoicePage({ serverId }: { serverId: string }) {`,
+        `function HostVoicePageInner({ serverId }: { serverId: string }) {`,
+        "rename HostVoicePage to inner",
+      ],
+      [
+        `const styles = StyleSheet.create((theme) => ({
+  loading: {
+    paddingVertical: theme.spacing[8],
+    alignItems: "center",
+  },
+  spinnerColor: {
+    color: theme.colors.foregroundMuted,
+  },
+}));`,
+        `const styles = StyleSheet.create((theme) => ({
+  loading: {
+    paddingVertical: theme.spacing[8],
+    alignItems: "center",
+  },
+  spinnerColor: {
+    color: theme.colors.foregroundMuted,
+  },
+}));
+
+// [paseo-ios15] live dictation: wrapper keeps the local card above every host state.
+export function HostVoicePage({ serverId }: { serverId: string }) {
+  return (
+    <View>
+      <LiveDictationSettingsCard />
+      <HostVoicePageInner serverId={serverId} />
+    </View>
+  );
+}`,
+        "live dictation settings wrapper",
+      ],
+    ],
+    "live dictation settings card"
+  );
+
+  patchStrictFile(
+    path.join(srcRoot, "composer", "input", "input.tsx"),
+    "// [paseo-ios15] live dictation",
+    [
+      [
+        `import { useDictation } from "@/hooks/use-dictation";`,
+        `import { useDictation } from "@/hooks/use-dictation";
+// [paseo-ios15] live dictation
+import { useLiveDictation } from "@/live-dictation/use-live-dictation";
+import { LiveMicIcon } from "@/live-dictation/live-mic-icon";`,
+        "live dictation imports",
+      ],
+      [
+        `function VoiceButtonIcon({
+  hovered,
+  isDictating,
+  isMutedRealtime,
+  glyph,
+  discGlyphSize,
+}: {
+  hovered: boolean;
+  isDictating: boolean;
+  isMutedRealtime: boolean;
+  glyph: ToolbarGlyph;
+  discGlyphSize: number;
+}) {
+  if (isDictating) {`,
+        `function VoiceButtonIcon({
+  hovered,
+  isDictating,
+  isMutedRealtime,
+  glyph,
+  discGlyphSize,
+  liveActive,
+  liveVolume,
+}: {
+  hovered: boolean;
+  isDictating: boolean;
+  isMutedRealtime: boolean;
+  glyph: ToolbarGlyph;
+  discGlyphSize: number;
+  liveActive: boolean;
+  liveVolume: number;
+}) {
+  // [paseo-ios15] live dictation: animated disc replaces the upstream recording square.
+  if (liveActive) {
+    return <LiveMicIcon volume={liveVolume} />;
+  }
+  if (isDictating) {`,
+        "VoiceButtonIcon accepts live recording state",
+      ],
+      [
+        `    const renderVoiceButtonIcon = useCallback(
+      ({ hovered }: { hovered?: boolean }) => (
+        <VoiceButtonIcon
+          hovered={Boolean(hovered)}
+          isDictating={isDictating}
+          isMutedRealtime={Boolean(isRealtimeVoiceForCurrentAgent && voice?.isMuted)}
+          glyph={toolbarGlyph}
+          discGlyphSize={discGlyphSize}
+        />
+      ),
+      [isDictating, isRealtimeVoiceForCurrentAgent, voice?.isMuted, toolbarGlyph, discGlyphSize],
+    );`,
+        `    const renderVoiceButtonIcon = useCallback(
+      ({ hovered }: { hovered?: boolean }) => (
+        <VoiceButtonIcon
+          hovered={Boolean(hovered)}
+          isDictating={isDictating}
+          isMutedRealtime={Boolean(isRealtimeVoiceForCurrentAgent && voice?.isMuted)}
+          glyph={toolbarGlyph}
+          discGlyphSize={discGlyphSize}
+          liveActive={live.isActive}
+          liveVolume={live.volume}
+        />
+      ),
+      [
+        isDictating,
+        isRealtimeVoiceForCurrentAgent,
+        voice?.isMuted,
+        toolbarGlyph,
+        discGlyphSize,
+        live.isActive,
+        live.volume,
+      ],
+    );`,
+        "renderVoiceButtonIcon passes live state",
+      ],
+      [
+        `    const canConfirmDictation = useCallback(() => client?.isConnected ?? false, [client]);
+    const isConnected = client?.isConnected ?? false;
+    const isDictationStartEnabled = computeIsDictationStartEnabled(
+      isReadyForDictation,
+      isConnected,
+      disabled,
+    );`,
+        `    const canConfirmDictation = useCallback(() => client?.isConnected ?? false, [client]);
+    const isConnected = client?.isConnected ?? false;
+
+    // [paseo-ios15] live dictation: phone-side streaming ASR, independent of the daemon.
+    const liveSessionRef = useRef<{
+      base: string;
+      pad: string;
+      writtenValue: string;
+      writtenLen: number;
+    } | null>(null);
+    const applyLiveText = useCallback(
+      (fullText: string) => {
+        const session = liveSessionRef.current;
+        if (!session) return;
+        const current = valueRef.current;
+        let next: string;
+        if (current === session.writtenValue) {
+          next = session.base + session.pad + fullText;
+        } else {
+          const delta = fullText.slice(session.writtenLen);
+          const pad = current.length > 0 && /[A-Za-z0-9]$/.test(current) ? " " : "";
+          next = current + (delta ? pad + delta : "");
+          session.base = current;
+          session.pad = pad;
+        }
+        if (next !== current) replaceText(next);
+        session.writtenValue = valueRef.current;
+        session.writtenLen = fullText.length;
+      },
+      [replaceText],
+    );
+    const live = useLiveDictation({
+      onText: applyLiveText,
+      onFinish: (finalText) => {
+        applyLiveText(finalText);
+        liveSessionRef.current = null;
+      },
+      onError: (error) => {
+        toast.error("实时听写失败：" + error.message);
+      },
+    });
+    const handleLiveVoicePress = useCallback(() => {
+      if (live.isActive) {
+        live.stop();
+        return;
+      }
+      const base = valueRef.current;
+      liveSessionRef.current = {
+        base,
+        pad: base.length > 0 && /[A-Za-z0-9]$/.test(base) ? " " : "",
+        writtenValue: base,
+        writtenLen: 0,
+      };
+      live.start();
+    }, [live]);
+    const isDictationStartEnabled = live.isAvailable
+      ? !disabled
+      : computeIsDictationStartEnabled(
+          isReadyForDictation,
+          isConnected,
+          disabled,
+        );`,
+        "useLiveDictation and local text insertion",
+      ],
+      [
+        `    const handleVoicePress = useCallback(
+      () =>
+        handleVoicePressImpl({
+          isRealtimeVoiceForCurrentAgent,
+          voice,
+          isDictating,
+          cancelDictation,
+          startDictationIfAvailable,
+        }),
+      [
+        cancelDictation,
+        isDictating,
+        isRealtimeVoiceForCurrentAgent,
+        startDictationIfAvailable,
+        voice,
+      ],
+    );`,
+        `    const handleVoicePress = useCallback(
+      () => {
+        // [paseo-ios15] live dictation: local streaming when available, upstream otherwise.
+        if (!isRealtimeVoiceForCurrentAgent && live.isAvailable) {
+          handleLiveVoicePress();
+          return;
+        }
+        return handleVoicePressImpl({
+          isRealtimeVoiceForCurrentAgent,
+          voice,
+          isDictating,
+          cancelDictation,
+          startDictationIfAvailable,
+        });
+      },
+      [
+        cancelDictation,
+        handleLiveVoicePress,
+        isDictating,
+        isRealtimeVoiceForCurrentAgent,
+        live.isAvailable,
+        startDictationIfAvailable,
+        voice,
+      ],
+    );`,
+        "mic press routes to live dictation",
+      ],
+      [
+        `    const handleSendMessage = useCallback(() => {
+      const liveValue = textInputRef.current?.getText() ?? valueRef.current;`,
+        `    const handleSendMessage = useCallback(() => {
+      // [paseo-ios15] live dictation: drop late results, send what is in the box right now.
+      if (live.isActive) {
+        live.cancel();
+      }
+      liveSessionRef.current = null;
+      const liveValue = textInputRef.current?.getText() ?? valueRef.current;`,
+        "send cancels live dictation",
+      ],
+      [
+        `    }, [
+      allowEmptySubmit,
+      attachments,
+      cwd,
+      onSubmit,
+      isAgentRunning,
+      hasExternalContent,
+      minimizeInputHeight,
+      preserveHeightOnSubmit,
+      updateLiveTextPresence,
+      exitFullscreen,
+    ]);`,
+        `    }, [
+      allowEmptySubmit,
+      attachments,
+      cwd,
+      onSubmit,
+      isAgentRunning,
+      hasExternalContent,
+      minimizeInputHeight,
+      preserveHeightOnSubmit,
+      updateLiveTextPresence,
+      exitFullscreen,
+      live.cancel,
+      live.isActive,
+    ]);`,
+        "send deps include live state",
+      ],
+    ],
+    "live dictation"
+  );
+}
+
 if (process.env.PASEO_UI_ONLY === "1") {
   patchSendButtonLightBlue();
   patchHideVoiceModeWhenDisabled();
   patchSkyRedesign();
-  patchPressFeedbackAnd120Hz();
+  // R21: disabled, UI stays identical to R18
   patchInkRedesign();
+  patchLiveDictation();
 } else if (process.env.PASEO_UI_TAIL === "1") {
   patchAppConfig();
   patchCompactMobileUI();
@@ -5169,8 +5503,9 @@ if (process.env.PASEO_UI_ONLY === "1") {
   patchSendButtonLightBlue();
   patchHideVoiceModeWhenDisabled();
   patchSkyRedesign();
-  patchPressFeedbackAnd120Hz();
+  // R21: disabled, UI stays identical to R18
   patchInkRedesign();
+  patchLiveDictation();
   patchAppConfig();
   patchCompactMobileUI();
   patchReactNativeMinIos();
