@@ -5,6 +5,18 @@ import { fileURLToPath } from "node:url";
 
 const HYBRID_PATCHES_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "hybrid-patches");
 
+// R23: every motion-feedback sub-patch is independently switchable.
+const MOTION_FEEDBACK = {
+  buttons: true,
+  composer: true,
+  sidebarHaptic: true,
+  switchSpring: true,
+  settingsSlide: true,
+  panelSpring: true,
+  sendBubble: true,
+  menuEasing: true,
+};
+
 /**
  * Patches Paseo (v0.12.0 natively, AND v0.13.0–v0.18.2 via Expo 54 / RN 0.81.5 hybrid downgrade)
  * to target iOS 15.0 for TrollStore unsigned IPA builds.
@@ -5483,6 +5495,967 @@ import { LiveMicIcon } from "@/live-dictation/live-mic-icon";`,
   );
 }
 
+// R23: iOS15 phone-side click feedback + motion (v2 + v2 supplement).
+// All animated nodes are standalone Animated.Views with static RN styles; they never share a
+// node with a Unistyles dynamic style.
+function patchMotionFeedback() {
+  const srcRoot = path.join(appDir, "src");
+  const patchRoot = path.join(HYBRID_PATCHES_DIR, "motion");
+  if (!fs.existsSync(patchRoot)) {
+    throw new Error("[hybrid] Missing motion patch assets: " + patchRoot);
+  }
+
+  const motionFiles = ["haptics.ts", "press-scale.tsx", "trailing-action.tsx", "send-bubble.tsx"];
+  const destRoot = path.join(srcRoot, "motion");
+  fs.mkdirSync(destRoot, { recursive: true });
+  let copied = 0;
+  for (const rel of motionFiles) {
+    const source = path.join(patchRoot, rel);
+    if (!fs.existsSync(source)) throw new Error("[hybrid] Missing motion patch asset: " + source);
+    const dest = path.join(destRoot, rel);
+    const bytes = fs.readFileSync(source);
+    if (fs.existsSync(dest) && Buffer.compare(fs.readFileSync(dest), bytes) === 0) continue;
+    fs.writeFileSync(dest, bytes);
+    copied++;
+  }
+  console.log(
+    copied > 0
+      ? `[hybrid] Copied motion feedback (${copied} file(s)) -> ${path.relative(repoDir, destRoot)}`
+      : `[hybrid] Already applied motion feedback (${motionFiles.length} file(s)) -> ${path.relative(repoDir, destRoot)}`,
+  );
+
+  function enabled(name) {
+    if (!MOTION_FEEDBACK[name]) {
+      console.log(`[motion] ${name} disabled`);
+      return false;
+    }
+    return true;
+  }
+
+  // A1: shared press-scale buttons.
+  if (enabled("buttons")) {
+    patchStrictFile(
+      path.join(srcRoot, "components", "ui", "button.tsx"),
+      "// [paseo-ios15] motion feedback: press scale",
+      [
+        [
+          `import { StyleSheet, withUnistyles } from "react-native-unistyles";`,
+          `import { StyleSheet, withUnistyles } from "react-native-unistyles";
+// [paseo-ios15] motion feedback: press scale
+import { PressScaleView, splitLayoutStyle, usePressScale } from "@/motion/press-scale";`,
+          "motion import",
+        ],
+        [
+          `  const isDisabled = disabled || loading;
+`,
+          `  const isDisabled = disabled || loading;
+  // [paseo-ios15] motion feedback: press scale
+  const press = usePressScale(0.96, true, isDisabled);
+  const callerStyle = splitLayoutStyle(style);
+`,
+          "press scale hook",
+        ],
+        [
+          `      pressed ? styles.pressed : null,
+      isDisabled ? styles.disabled : null,
+      style,
+    ],
+    [sizeStyle, isIconOnly, iconOnlyStyle, variantStyle, isDisabled, style],`,
+          `      pressed ? styles.pressed : null,
+      isDisabled ? styles.disabled : null,
+      ...callerStyle.rest,
+    ],
+    [sizeStyle, isIconOnly, iconOnlyStyle, variantStyle, isDisabled, callerStyle],`,
+          "caller layout moves to the outer animated layer",
+        ],
+        [
+          `  return (
+    <Pressable
+      {...props}`,
+          `  return (
+    <PressScaleView style={[press.animatedStyle, callerStyle.layout]}>
+      <Pressable
+        {...props}`,
+          "open animated wrapper",
+        ],
+        [
+          `      onHoverOut={handleHoverOut}
+      style={pressableStyle}`,
+          `      onHoverOut={handleHoverOut}
+      onPressIn={press.onPressIn}
+      onPressOut={press.onPressOut}
+      style={pressableStyle}`,
+          "wire press handlers",
+        ],
+        [
+          `    </Pressable>
+  );
+}`,
+          `      </Pressable>
+    </PressScaleView>
+  );
+}`,
+          "close animated wrapper",
+        ],
+      ],
+      "motion buttons: Button",
+    );
+
+    patchStrictFile(
+      path.join(srcRoot, "components", "headers", "header-toggle-button.tsx"),
+      "// [paseo-ios15] motion feedback: header toggle press scale",
+      [
+        [
+          `import { StyleSheet } from "react-native-unistyles";`,
+          `import { StyleSheet } from "react-native-unistyles";
+// [paseo-ios15] motion feedback: header toggle press scale
+import { PressScaleView, usePressScale } from "@/motion/press-scale";`,
+          "motion import",
+        ],
+        [
+          `  const combinedStyle = useIconButtonChromeStyle({
+    size: "large",
+    disabled: Boolean(disabled),
+    style,
+  });
+
+  return (
+    <Tooltip delayDuration={tooltipDelayDuration} enabledOnDesktop enabledOnMobile={false}>`,
+          `  const combinedStyle = useIconButtonChromeStyle({
+    size: "large",
+    disabled: Boolean(disabled),
+    style,
+  });
+  const press = usePressScale(0.96, true, Boolean(disabled));
+
+  return (
+    <PressScaleView style={press.animatedStyle}>
+    <Tooltip delayDuration={tooltipDelayDuration} enabledOnDesktop enabledOnMobile={false}>`,
+          "press scale hook and wrapper",
+        ],
+        [
+          `        onPress={onPress}
+        style={combinedStyle}`,
+          `        onPress={onPress}
+        onPressIn={press.onPressIn}
+        onPressOut={press.onPressOut}
+        style={combinedStyle}`,
+          "wire press handlers",
+        ],
+        [
+          `      </TooltipContent>
+    </Tooltip>
+  );
+}`,
+          `      </TooltipContent>
+    </Tooltip>
+    </PressScaleView>
+  );
+}`,
+          "close animated wrapper",
+        ],
+      ],
+      "motion buttons: HeaderToggleButton",
+    );
+
+    patchStrictFile(
+      path.join(srcRoot, "components", "ui", "pane-content-toolbar.tsx"),
+      "// [paseo-ios15] motion feedback: toolbar press scale",
+      [
+        [
+          `import { StyleSheet } from "react-native-unistyles";`,
+          `import { StyleSheet } from "react-native-unistyles";
+// [paseo-ios15] motion feedback: toolbar press scale
+import { PressScaleView, usePressScale } from "@/motion/press-scale";`,
+          "motion import",
+        ],
+        [
+          `  const tooltip = (
+`,
+          `  const press = usePressScale(0.96, true, Boolean(disabled));
+  const tooltip = (
+`,
+          "press scale hook",
+        ],
+        [
+          `  if (kind === "menu") {
+    return (
+      <Tooltip delayDuration={300} enabledOnDesktop enabledOnMobile={false}>
+        <TooltipTrigger asChild triggerRefProp="triggerRef">`,
+          `  if (kind === "menu") {
+    return (
+      <PressScaleView style={press.animatedStyle}>
+      <Tooltip delayDuration={300} enabledOnDesktop enabledOnMobile={false}>
+        <TooltipTrigger
+          asChild
+          triggerRefProp="triggerRef"
+          onPressIn={press.onPressIn}
+          onPressOut={press.onPressOut}
+        >`,
+          "menu branch wrapper and handlers",
+        ],
+        [
+          `        {tooltip}
+      </Tooltip>
+    );
+  }
+
+  return (
+    <Tooltip delayDuration={300} enabledOnDesktop enabledOnMobile={false}>
+      <TooltipTrigger
+        {...props}`,
+          `        {tooltip}
+      </Tooltip>
+      </PressScaleView>
+    );
+  }
+
+  return (
+    <PressScaleView style={press.animatedStyle}>
+    <Tooltip delayDuration={300} enabledOnDesktop enabledOnMobile={false}>
+      <TooltipTrigger
+        {...props}
+        onPressIn={press.onPressIn}
+        onPressOut={press.onPressOut}`,
+          "action branch wrapper and handlers",
+        ],
+        [
+          `      {tooltip}
+    </Tooltip>
+  );
+}
+
+export function paneContentToolbarIconSize`,
+          `      {tooltip}
+    </Tooltip>
+    </PressScaleView>
+  );
+}
+
+export function paneContentToolbarIconSize`,
+          "close action branch wrapper",
+        ],
+      ],
+      "motion buttons: ToolbarButton",
+    );
+
+    patchStrictFile(
+      path.join(srcRoot, "components", "ui", "dropdown-trigger.tsx"),
+      "// [paseo-ios15] motion feedback: dropdown press scale",
+      [
+        [
+          `import { StyleSheet, withUnistyles } from "react-native-unistyles";`,
+          `import { StyleSheet, withUnistyles } from "react-native-unistyles";
+// [paseo-ios15] motion feedback: dropdown press scale
+import { PressScaleView, usePressScale } from "@/motion/press-scale";`,
+          "motion import",
+        ],
+        [
+          `  const labelStyle = useMemo(() => [styles.label, size === "sm" && styles.labelSm], [size]);
+
+  return (
+    <DropdownMenuTrigger {...props} disabled={disabled} style={triggerStyle}>`,
+          `  const labelStyle = useMemo(() => [styles.label, size === "sm" && styles.labelSm], [size]);
+  const press = usePressScale(0.96, true, Boolean(disabled));
+
+  return (
+    <PressScaleView style={press.animatedStyle}>
+    <DropdownMenuTrigger
+      {...props}
+      disabled={disabled}
+      onPressIn={press.onPressIn}
+      onPressOut={press.onPressOut}
+      style={triggerStyle}>`,
+          "press scale hook and wrapper",
+        ],
+        [
+          `    </DropdownMenuTrigger>
+  );
+}`,
+          `    </DropdownMenuTrigger>
+    </PressScaleView>
+  );
+}`,
+          "close animated wrapper",
+        ],
+      ],
+      "motion buttons: DropdownTrigger",
+    );
+  }
+
+  // A2 + v2 supplement: composer inputs, send and trailing action.
+  if (enabled("composer")) {
+    patchStrictFile(
+      path.join(srcRoot, "composer", "agent-controls", "control.tsx"),
+      "// [paseo-ios15] motion feedback: agent control press scale",
+      [
+        [
+          `import { Text, View, type PressableStateCallbackType } from "react-native";`,
+          `import {
+  StyleSheet as RNStyleSheet,
+  Text,
+  View,
+  type PressableStateCallbackType,
+} from "react-native";`,
+          "static RN StyleSheet import",
+        ],
+        [
+          `import { StyleSheet } from "react-native-unistyles";`,
+          `import { StyleSheet } from "react-native-unistyles";
+// [paseo-ios15] motion feedback: agent control press scale
+import { PressScaleView, usePressScale } from "@/motion/press-scale";`,
+          "motion import",
+        ],
+        [
+          `export const AgentControlTrigger = forwardRef<View, AgentControlTriggerProps>(`,
+          `// [paseo-ios15] motion feedback: standalone static style for the wrapper.
+const PRESS_WRAPPER = RNStyleSheet.create({ root: { flexShrink: 1 } }).root;
+
+export const AgentControlTrigger = forwardRef<View, AgentControlTriggerProps>(`,
+          "static wrapper style",
+        ],
+        [
+          `    const { glyphs } = useComposerControlLayout();`,
+          `    const { glyphs } = useComposerControlLayout();
+    const press = usePressScale(0.96, true, Boolean(disabled));`,
+          "press scale hook",
+        ],
+        [
+          `    return (
+      <ComboboxTrigger
+        {...triggerProps}
+        ref={ref}
+        collapsable={false}
+        disabled={disabled}
+        onPress={onPress}`,
+          `    return (
+      <PressScaleView style={[PRESS_WRAPPER, press.animatedStyle]}>
+      <ComboboxTrigger
+        {...triggerProps}
+        ref={ref}
+        collapsable={false}
+        disabled={disabled}
+        onPress={onPress}
+        onPressIn={press.onPressIn}
+        onPressOut={press.onPressOut}`,
+          "wrapper and handlers",
+        ],
+        [
+          `      </ComboboxTrigger>
+    );
+  },
+);`,
+          `      </ComboboxTrigger>
+      </PressScaleView>
+    );
+  },
+);`,
+          "close animated wrapper",
+        ],
+      ],
+      "motion composer: agent control pills",
+    );
+
+    patchStrictFile(
+      path.join(srcRoot, "composer", "input", "input.tsx"),
+      "// [paseo-ios15] motion feedback: composer",
+      [
+        [
+          `import { supportsTouchHaptics } from "@/constants/touch-timing";`,
+          `import { supportsTouchHaptics } from "@/constants/touch-timing";
+// [paseo-ios15] motion feedback: composer
+import { lightHaptic } from "@/motion/haptics";
+import { PressScaleView, usePressScale } from "@/motion/press-scale";
+import { TrailingActionMotion } from "@/motion/trailing-action";`,
+          "motion imports",
+        ],
+        [
+          `  const isButtonDisabled = !isConnected || disabled;
+  if (!visible) return null;
+  return (
+    <DropdownMenu compactMode="sheet">`,
+          `  const isButtonDisabled = !isConnected || disabled;
+  const press = usePressScale(0.9, true, isButtonDisabled);
+  if (!visible) return null;
+  return (
+    <PressScaleView style={press.animatedStyle}>
+    <DropdownMenu compactMode="sheet">`,
+          "attach button press scale",
+        ],
+        [
+          `          <DropdownMenuTrigger
+            disabled={isButtonDisabled}
+            accessibilityLabel={addAttachmentLabel}`,
+          `          <DropdownMenuTrigger
+            disabled={isButtonDisabled}
+            onPressIn={press.onPressIn}
+            onPressOut={press.onPressOut}
+            accessibilityLabel={addAttachmentLabel}`,
+          "attach button handlers",
+        ],
+        [
+          `      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}`,
+          `      </DropdownMenuContent>
+    </DropdownMenu>
+    </PressScaleView>
+  );
+}`,
+          "close attach button wrapper",
+        ],
+        [
+          `  const shortcut = isRealtimeVoiceForCurrentAgent ? voiceMuteToggleKeys : dictationToggleKeys;
+  if (!visible) return null;
+  return (
+    <Tooltip delayDuration={0} enabledOnDesktop enabledOnMobile={false}>
+      <TooltipTrigger
+        onPress={onVoicePress}
+        disabled={!isDictationStartEnabled}`,
+          `  const shortcut = isRealtimeVoiceForCurrentAgent ? voiceMuteToggleKeys : dictationToggleKeys;
+  const press = usePressScale(0.9, true, !isDictationStartEnabled);
+  if (!visible) return null;
+  return (
+    <PressScaleView style={press.animatedStyle}>
+    <Tooltip delayDuration={0} enabledOnDesktop enabledOnMobile={false}>
+      <TooltipTrigger
+        onPress={onVoicePress}
+        onPressIn={press.onPressIn}
+        onPressOut={press.onPressOut}
+        disabled={!isDictationStartEnabled}`,
+          "mic press scale and wrapper",
+        ],
+        [
+          `      </TooltipContent>
+    </Tooltip>
+  );
+}
+
+function SendButtonTooltip(`,
+          `      </TooltipContent>
+    </Tooltip>
+    </PressScaleView>
+  );
+}
+
+function SendButtonTooltip(`,
+          "close mic wrapper",
+        ],
+        [
+          `  if (!shouldShow) return null;
+  return (
+    <Tooltip delayDuration={0} enabledOnDesktop enabledOnMobile={false}>
+      <TooltipTrigger
+        onPress={canPressLoadingButton ? onSubmitLoadingPress : onDefaultSendAction}
+        onLongPress={canPressLoadingButton ? undefined : onLongPressSend}
+        disabled={isSendButtonDisabled}`,
+          `  const press = usePressScale(0.9, false, isSendButtonDisabled);
+  if (!shouldShow) return null;
+  return (
+    <PressScaleView style={press.animatedStyle}>
+    <Tooltip delayDuration={0} enabledOnDesktop enabledOnMobile={false}>
+      <TooltipTrigger
+        onPress={canPressLoadingButton ? onSubmitLoadingPress : onDefaultSendAction}
+        onPressIn={press.onPressIn}
+        onPressOut={press.onPressOut}
+        onLongPress={canPressLoadingButton ? undefined : onLongPressSend}
+        disabled={isSendButtonDisabled}`,
+          "send press scale and wrapper",
+        ],
+        [
+          `      </TooltipContent>
+    </Tooltip>
+  );
+}
+
+type PrimaryActionKind`,
+          `      </TooltipContent>
+    </Tooltip>
+    </PressScaleView>
+  );
+}
+
+type PrimaryActionKind`,
+          "close send wrapper",
+        ],
+        [
+          `  ) {
+    return;
+  }
+  ctx.exitFullscreen();`,
+          `  ) {
+    return;
+  }
+  // [paseo-ios15] motion feedback: one haptic only when a message actually goes out.
+  lightHaptic();
+  ctx.exitFullscreen();`,
+          "send succeeds haptic",
+        ],
+        [
+          `    const sendButton = useMemo(
+      () => (
+        <PrimaryAction`,
+          `    const sendButton = useMemo(
+      () => (
+        <TrailingActionMotion kind={presentedActionKind}>
+        <PrimaryAction`,
+          "trailing switch fades in",
+        ],
+        [
+          `          sendTooltipLabel={sendTooltipLabel}
+        />
+      ),
+      [
+        presentedActionKind,`,
+          `          sendTooltipLabel={sendTooltipLabel}
+        />
+        </TrailingActionMotion>
+      ),
+      [
+        presentedActionKind,`,
+          "close trailing switch wrapper",
+        ],
+      ],
+      "motion composer: input",
+    );
+  }
+
+  // A3: sidebar row haptic on acknowledgment (confirmed switch), not on press-in.
+  if (enabled("sidebarHaptic")) {
+    patchStrictFile(
+      path.join(appDir, "modules", "paseo-press-feedback", "src", "ui", "index.tsx"),
+      "// [paseo-ios15] motion feedback: sidebar haptic",
+      [
+        [
+          `import { acceptWorkspaceRowPress } from "../accept";`,
+          `import { acceptWorkspaceRowPress } from "../accept";
+// [paseo-ios15] motion feedback: sidebar haptic
+import { selectionHaptic } from "@/motion/haptics";`,
+          "motion import",
+        ],
+        [
+          `      acknowledge: () => {
+        void feedback.current?.acknowledge();
+      },`,
+          `      acknowledge: () => {
+        void feedback.current?.acknowledge();
+        selectionHaptic();
+      },`,
+          "selection haptic on acknowledge",
+        ],
+      ],
+      "motion sidebar haptic",
+    );
+  }
+
+  // A4: switch spring + selection haptic.
+  if (enabled("switchSpring")) {
+    patchStrictFile(
+      path.join(srcRoot, "components", "ui", "switch.tsx"),
+      "// [paseo-ios15] motion feedback: switch spring",
+      [
+        [
+          `  useDerivedValue,
+  withTiming,
+} from "react-native-reanimated";`,
+          `  useDerivedValue,
+  withSpring,
+} from "react-native-reanimated";`,
+          "withSpring import",
+        ],
+        [
+          `import { StyleSheet, withUnistyles } from "react-native-unistyles";`,
+          `import { StyleSheet, withUnistyles } from "react-native-unistyles";
+// [paseo-ios15] motion feedback: switch spring
+import { selectionHaptic } from "@/motion/haptics";`,
+          "motion import",
+        ],
+        [
+          `const TIMING = { duration: 180, easing: Easing.inOut(Easing.ease) };
+`,
+          ``,
+          "drop unused timing",
+        ],
+        [
+          `  Easing,
+  interpolateColor,`,
+          `  interpolateColor,`,
+          "drop unused Easing",
+        ],
+        [
+          `  const progress = useDerivedValue(() => withTiming(value ? 1 : 0, TIMING));`,
+          `  // [paseo-ios15] motion feedback: spring thumb, no overshoot.
+  const progress = useDerivedValue(() =>
+    withSpring(value ? 1 : 0, {
+      damping: 20,
+      stiffness: 320,
+      mass: 0.6,
+      overshootClamping: true,
+    }),
+  );`,
+          "spring progress",
+        ],
+        [
+          `      if (disabled || value === null) return;
+      onValueChange?.(!value);`,
+          `      if (disabled || value === null) return;
+      selectionHaptic();
+      onValueChange?.(!value);`,
+          "selection haptic on toggle",
+        ],
+      ],
+      "motion switch spring",
+    );
+  }
+
+  // B1: only settings secondary screens push; root / host stacks stay as upstream.
+  if (enabled("settingsSlide")) {
+    patchStrictFile(
+      path.join(srcRoot, "app", "_layout.tsx"),
+      "// [paseo-ios15] motion feedback: settings slide",
+      [
+        [
+          `const ROOT_STACK_SCREEN_OPTIONS = {`,
+          `// [paseo-ios15] motion feedback: settings slide
+const ROOT_STACK_SCREEN_OPTIONS = {`,
+          "marker",
+        ],
+        [
+          `        <Stack.Screen name="settings/[section]" />
+        <Stack.Screen name="settings/hosts/index" />`,
+          `        <Stack.Screen name="settings/[section]" options={{ animation: "slide_from_right" }} />
+        <Stack.Screen name="settings/hosts/index" options={{ animation: "slide_from_right" }} />`,
+          "settings second level",
+        ],
+        [
+          `      <Stack.Screen name="settings/device-hosts/[serverId]" />
+      <Stack.Screen name="settings/hosts/[serverId]/index" />
+      <Stack.Screen name="settings/hosts/[serverId]/[hostSection]" />
+      <Stack.Screen name="settings/hosts/[serverId]/plugins/[pluginId]/index" />
+      <Stack.Screen name="settings/hosts/[serverId]/plugins/[pluginId]/[screenId]" />
+      <Stack.Screen name="settings/hosts/[serverId]/plugin-directory/[owner]/[slug]" />
+      <Stack.Screen name="settings/hosts/[serverId]/projects/index" />
+      <Stack.Screen name="settings/hosts/[serverId]/projects/[projectId]" />
+      <Stack.Screen name="settings/hosts/[serverId]/providers/[providerId]" />`,
+          `      <Stack.Screen name="settings/device-hosts/[serverId]" options={{ animation: "slide_from_right" }} />
+      <Stack.Screen name="settings/hosts/[serverId]/index" options={{ animation: "slide_from_right" }} />
+      <Stack.Screen name="settings/hosts/[serverId]/[hostSection]" options={{ animation: "slide_from_right" }} />
+      <Stack.Screen name="settings/hosts/[serverId]/plugins/[pluginId]/index" options={{ animation: "slide_from_right" }} />
+      <Stack.Screen name="settings/hosts/[serverId]/plugins/[pluginId]/[screenId]" options={{ animation: "slide_from_right" }} />
+      <Stack.Screen name="settings/hosts/[serverId]/plugin-directory/[owner]/[slug]" options={{ animation: "slide_from_right" }} />
+      <Stack.Screen name="settings/hosts/[serverId]/projects/index" options={{ animation: "slide_from_right" }} />
+      <Stack.Screen name="settings/hosts/[serverId]/projects/[projectId]" options={{ animation: "slide_from_right" }} />
+      <Stack.Screen name="settings/hosts/[serverId]/providers/[providerId]" options={{ animation: "slide_from_right" }} />`,
+          "settings deeper levels",
+        ],
+      ],
+      "motion settings slide",
+    );
+  }
+
+  // B2: phone panel spring with strict rest thresholds and anchor snap-back.
+  if (enabled("panelSpring")) {
+    patchStrictFile(
+      path.join(srcRoot, "mobile-panels", "provider.tsx"),
+      "// [paseo-ios15] motion feedback: panel spring",
+      [
+        [
+          `  useSharedValue,
+  withTiming,
+  type SharedValue,`,
+          `  useSharedValue,
+  withSpring,
+  withTiming,
+  type SharedValue,`,
+          "withSpring import",
+        ],
+        [
+          `const ANIMATION_EASING = Easing.bezier(0.25, 0.1, 0.25, 1);`,
+          `const ANIMATION_EASING = Easing.bezier(0.25, 0.1, 0.25, 1);
+// [paseo-ios15] motion feedback: panel spring
+const PANEL_SPRING = {
+  damping: 26,
+  stiffness: 320,
+  mass: 0.8,
+  overshootClamping: true,
+  restDisplacementThreshold: 0.001,
+  restSpeedThreshold: 0.01,
+};`,
+          "panel spring config",
+        ],
+        [
+          `interface FinishGestureInput {
+  startedRevision: number;
+  success: boolean;
+  target: MobilePanelView;
+}`,
+          `interface FinishGestureInput {
+  startedRevision: number;
+  success: boolean;
+  target: MobilePanelView;
+  velocity?: number;
+}`,
+          "gesture velocity input",
+        ],
+        [
+          `  const animateTransition = useCallback(
+    (transition: MobilePanelTransition) => {`,
+          `  const animateTransition = useCallback(
+    (transition: MobilePanelTransition, velocity = 0) => {`,
+          "velocity parameter",
+        ],
+        [
+          `      const target = transition.animationTarget;
+      position.value = withTiming(getMobilePanelAnchor(target), {
+        duration: ANIMATION_DURATION,
+        easing: ANIMATION_EASING,
+      });`,
+          `      const target = transition.animationTarget;
+      const anchor = getMobilePanelAnchor(target);
+      position.value = withSpring(
+        anchor,
+        { ...PANEL_SPRING, velocity },
+        (finished) => {
+          "worklet";
+          // Strict threshold can settle a hair off the anchor; align exactly at the end.
+          if (finished) position.value = anchor;
+        },
+      );`,
+          "spring with completion snap",
+        ],
+        [
+          `    ({ startedRevision, target, success }: FinishGestureInput): MobilePanelCommit | null => {`,
+          `    ({ startedRevision, target, success, velocity }: FinishGestureInput): MobilePanelCommit | null => {`,
+          "read velocity",
+        ],
+        [
+          `      motionState.value = transition.state;
+      animateTransition(transition);
+      return transition.commit ?? null;`,
+          `      motionState.value = transition.state;
+      animateTransition(transition, velocity);
+      return transition.commit ?? null;`,
+          "pass velocity through",
+        ],
+      ],
+      "motion panel spring",
+    );
+
+    patchStrictFile(
+      path.join(srcRoot, "mobile-panels", "gestures.ts"),
+      "// [paseo-ios15] motion feedback: panel gesture velocity",
+      [
+        [
+          `function isCurrentSelection(startedRevision: number): boolean {`,
+          `// [paseo-ios15] motion feedback: panel gesture velocity
+const PANEL_GESTURE_VELOCITY_CLAMP = 8;
+function panelGestureVelocity(velocityX: number, width: number): number {
+  const normalized = -velocityX / width;
+  return Math.max(-PANEL_GESTURE_VELOCITY_CLAMP, Math.min(PANEL_GESTURE_VELOCITY_CLAMP, normalized));
+}
+
+function isCurrentSelection(startedRevision: number): boolean {`,
+          "normalized velocity helper",
+        ],
+        [
+          `            target: shouldOpen ? "agent-list" : "agent",
+            success,
+          });`,
+          `            target: shouldOpen ? "agent-list" : "agent",
+            success,
+            velocity: panelGestureVelocity(event.velocityX, width),
+          });`,
+          "left open velocity",
+        ],
+        [
+          `            target: shouldClose ? "agent" : "agent-list",
+            success,
+          });`,
+          `            target: shouldClose ? "agent" : "agent-list",
+            success,
+            velocity: panelGestureVelocity(event.velocityX, width),
+          });`,
+          "left close velocity",
+        ],
+        [
+          `            target: shouldOpen ? "file-explorer" : "agent",
+            success,
+          });`,
+          `            target: shouldOpen ? "file-explorer" : "agent",
+            success,
+            velocity: panelGestureVelocity(event.velocityX, windowWidth),
+          });`,
+          "right open velocity",
+        ],
+        [
+          `            target: shouldClose ? "agent" : "file-explorer",
+            success,
+          });`,
+          `            target: shouldClose ? "agent" : "file-explorer",
+            success,
+            velocity: panelGestureVelocity(event.velocityX, windowWidth),
+          });`,
+          "right close velocity",
+        ],
+      ],
+      "motion panel gesture velocity",
+    );
+  }
+
+  // B3: one-shot float-in for the message just sent.
+  if (enabled("sendBubble")) {
+    patchStrictFile(
+      path.join(srcRoot, "composer", "submission", "writer.ts"),
+      "// [paseo-ios15] motion feedback: send bubble",
+      [
+        [
+          `import { useSessionStore } from "@/stores/session-store";`,
+          `import { useSessionStore } from "@/stores/session-store";
+// [paseo-ios15] motion feedback: send bubble
+import { queueSendBubble } from "@/motion/send-bubble";`,
+          "motion import",
+        ],
+        [
+          `function appendUntrackedSubmission(
+  serverId: string,
+  agentId: string,
+  message: UserMessageItem,
+  options?: { providerSwitch?: ProviderSwitchItem },
+) {
+  const session = useSessionStore.getState().sessions[serverId];
+  if (!session) return;`,
+          `function appendUntrackedSubmission(
+  serverId: string,
+  agentId: string,
+  message: UserMessageItem,
+  options?: { providerSwitch?: ProviderSwitchItem },
+) {
+  const session = useSessionStore.getState().sessions[serverId];
+  if (!session) return;
+  queueSendBubble(message.clientMessageId);`,
+          "queue untracked submission",
+        ],
+        [
+          `    begin: (agentId, message, options) =>
+      useSessionStore.getState().beginAgentMessageSubmission(serverId, agentId, message, options),`,
+          `    begin: (agentId, message, options) => {
+      queueSendBubble(message.clientMessageId);
+      return useSessionStore
+        .getState()
+        .beginAgentMessageSubmission(serverId, agentId, message, options);
+    },`,
+          "queue tracked submission",
+        ],
+      ],
+      "motion send bubble writer",
+    );
+
+    patchStrictFile(
+      path.join(srcRoot, "agent-stream", "view.tsx"),
+      "// [paseo-ios15] motion feedback: send bubble",
+      [
+        [
+          `import { useSessionStore } from "@/stores/session-store";`,
+          `import { useSessionStore } from "@/stores/session-store";
+// [paseo-ios15] motion feedback: send bubble
+import { SendBubbleMotion } from "@/motion/send-bubble";`,
+          "motion import",
+        ],
+        [
+          `        return (
+          <UserMessage
+            itemId={item.id}`,
+          `        return (
+          <SendBubbleMotion clientMessageId={item.clientMessageId}>
+          <UserMessage
+            itemId={item.id}`,
+          "open bubble wrapper",
+          ],
+          [
+            `            isPending={
+              item.clientMessageId !== undefined &&
+              pendingClientMessageIds.has(item.clientMessageId)
+            }
+          />
+        );`,
+          `            isPending={
+              item.clientMessageId !== undefined &&
+              pendingClientMessageIds.has(item.clientMessageId)
+            }
+          />
+          </SendBubbleMotion>
+        );`,
+          "close bubble wrapper",
+        ],
+      ],
+      "motion send bubble view",
+    );
+  }
+
+  // B4: popover easing and shorter sheet teardown.
+  if (enabled("menuEasing")) {
+    patchStrictFile(
+      path.join(srcRoot, "components", "ui", "menu", "menu-overlay.tsx"),
+      "// [paseo-ios15] motion feedback: menu easing",
+      [
+        [
+          `import { Keyframe, runOnJS } from "react-native-reanimated";`,
+          `import { Easing, Keyframe, runOnJS } from "react-native-reanimated";
+// [paseo-ios15] motion feedback: menu easing`,
+          "motion import",
+        ],
+        [
+          `const contentEntering = new Keyframe({
+  0: { opacity: 0, transform: [{ scale: 0.97 }] },
+  100: { opacity: 1, transform: [{ scale: 1 }] },
+}).duration(CONTENT_ENTERING_DURATION_MS);`,
+          `const contentEntering = new Keyframe({
+  0: { opacity: 0, transform: [{ scale: 0.97 }] },
+  100: { opacity: 1, transform: [{ scale: 1 }], easing: Easing.out(Easing.cubic) },
+}).duration(CONTENT_ENTERING_DURATION_MS);`,
+          "native entering ease-out",
+        ],
+        [
+          `      ?.animate(WEB_CONTENT_ENTERING_KEYFRAMES, CONTENT_ENTERING_DURATION_MS);`,
+          `      ?.animate(WEB_CONTENT_ENTERING_KEYFRAMES, {
+        duration: CONTENT_ENTERING_DURATION_MS,
+        easing: "ease-out",
+      });`,
+          "web entering ease-out",
+        ],
+      ],
+      "motion menu easing",
+    );
+
+    patchStrictFile(
+      path.join(srcRoot, "components", "ui", "isolated-bottom-sheet-modal", "index.tsx"),
+      "// [paseo-ios15] motion feedback: sheet easing",
+      [
+        [
+          `import { runOnJS, useAnimatedReaction, useSharedValue } from "react-native-reanimated";`,
+          `import { Easing, runOnJS, useAnimatedReaction, useSharedValue } from "react-native-reanimated";
+// [paseo-ios15] motion feedback: sheet easing
+const SHEET_ANIMATION_CONFIGS = {
+  duration: 200,
+  easing: Easing.out(Easing.cubic),
+};`,
+          "motion import and configs",
+        ],
+        [
+          `      stackBehavior={presentation}
+      backdropComponent={backdropOpacity === undefined ? undefined : renderBackdrop}`,
+          `      stackBehavior={presentation}
+      animationConfigs={SHEET_ANIMATION_CONFIGS}
+      backdropComponent={backdropOpacity === undefined ? undefined : renderBackdrop}`,
+          "sheet animation config",
+        ],
+      ],
+      "motion sheet easing",
+    );
+  }
+}
+
 if (process.env.PASEO_UI_ONLY === "1") {
   patchSendButtonLightBlue();
   patchHideVoiceModeWhenDisabled();
@@ -5490,6 +6463,7 @@ if (process.env.PASEO_UI_ONLY === "1") {
   // R21: disabled, UI stays identical to R18
   patchInkRedesign();
   patchLiveDictation();
+  patchMotionFeedback();
 } else if (process.env.PASEO_UI_TAIL === "1") {
   patchAppConfig();
   patchCompactMobileUI();
@@ -5508,6 +6482,7 @@ if (process.env.PASEO_UI_ONLY === "1") {
   // R21: disabled, UI stays identical to R18
   patchInkRedesign();
   patchLiveDictation();
+  patchMotionFeedback();
   patchAppConfig();
   patchCompactMobileUI();
   patchReactNativeMinIos();
