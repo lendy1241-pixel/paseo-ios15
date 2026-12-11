@@ -5333,6 +5333,8 @@ import { LiveMicIcon } from "@/live-dictation/live-mic-icon";`,
     const liveSessionRef = useRef<{
       base: string;
       pad: string;
+      // Length of the recognised text already absorbed into base (after a manual edit).
+      offset: number;
       writtenValue: string;
       writtenLen: number;
     } | null>(null);
@@ -5341,16 +5343,15 @@ import { LiveMicIcon } from "@/live-dictation/live-mic-icon";`,
         const session = liveSessionRef.current;
         if (!session) return;
         const current = valueRef.current;
-        let next: string;
-        if (current === session.writtenValue) {
-          next = session.base + session.pad + fullText;
-        } else {
-          const delta = fullText.slice(session.writtenLen);
-          const pad = current.length > 0 && /[A-Za-z0-9]$/.test(current) ? " " : "";
-          next = current + (delta ? pad + delta : "");
+        if (current !== session.writtenValue) {
+          // The user edited the box mid-dictation: keep their text as the new base and only
+          // append recognised text that was not written yet (R22: avoids duplicating it).
           session.base = current;
-          session.pad = pad;
+          session.pad = current.length > 0 && /[A-Za-z0-9]$/.test(current) ? " " : "";
+          session.offset = session.writtenLen;
         }
+        const tail = fullText.slice(Math.min(session.offset, fullText.length));
+        const next = session.base + (tail ? session.pad + tail : "");
         if (next !== current) replaceText(next);
         session.writtenValue = valueRef.current;
         session.writtenLen = fullText.length;
@@ -5376,6 +5377,7 @@ import { LiveMicIcon } from "@/live-dictation/live-mic-icon";`,
       liveSessionRef.current = {
         base,
         pad: base.length > 0 && /[A-Za-z0-9]$/.test(base) ? " " : "",
+        offset: 0,
         writtenValue: base,
         writtenLen: 0,
       };
