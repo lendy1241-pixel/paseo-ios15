@@ -249,6 +249,15 @@ function patchPreInstallExpo54Hybrid() {
       console.warn(`[hybrid] WARN missing ${rnPatchSrc}; responder touch-count fix not applied`);
     }
 
+    // R25: guard RNGH 2.28.0 listeners/updaters against findNodeHandle calls on unmounted GestureDetectors.
+    const rnghPatchSrc = path.join(HYBRID_PATCHES_DIR, "react-native-gesture-handler+2.28.0.patch");
+    if (fs.existsSync(rnghPatchSrc)) {
+      fs.copyFileSync(rnghPatchSrc, path.join(patchesDir, "react-native-gesture-handler+2.28.0.patch"));
+      console.log("[hybrid] Added patches/react-native-gesture-handler+2.28.0.patch (unmounted GestureDetector guard)");
+    } else {
+      throw new Error(`[hybrid] Missing required patch ${rnghPatchSrc}`);
+    }
+
     // Strip the RN 0.86-targeted ShadowTreeManager.cpp synchronous-commit hunk from
     // react-native-unistyles+3.2.4.patch so RN 0.81.5 keeps the proven v0.12.0 Unistyles C++ path.
     const unistylesPatchPath = path.join(patchesDir, "react-native-unistyles+3.2.4.patch");

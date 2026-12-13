@@ -140,6 +140,7 @@ switch ($Action) {
             '.github/workflows/build-trollstore-ipa.yml',
             'scripts/patch-v0120-ios15.mjs',
             'scripts/hybrid-patches/react-native+0.81.5.patch',
+            'scripts/hybrid-patches/react-native-gesture-handler+2.28.0.patch',
             'scripts/hybrid-patches/host-password-prompt.tsx',
             'scripts/hybrid-patches/live-dictation/providers/types.ts',
             'scripts/hybrid-patches/live-dictation/providers/doubao.ts',

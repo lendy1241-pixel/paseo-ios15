@@ -1,0 +1,84 @@
+diff --git a/node_modules/react-native-gesture-handler/lib/commonjs/handlers/gestures/GestureDetector/useDetectorUpdater.js b/node_modules/react-native-gesture-handler/lib/commonjs/handlers/gestures/GestureDetector/useDetectorUpdater.js
+index 27a4164..33fdfd2 100644
+--- a/node_modules/react-native-gesture-handler/lib/commonjs/handlers/gestures/GestureDetector/useDetectorUpdater.js
++++ b/node_modules/react-native-gesture-handler/lib/commonjs/handlers/gestures/GestureDetector/useDetectorUpdater.js
+@@ -20,6 +20,9 @@ function useDetectorUpdater(state, preparedGesture, gesturesToAttach, gestureCon
+   const updateAttachedGestures = (0, _react.useCallback)(
+   // skipConfigUpdate is used to prevent unnecessary updates when only checking if the view has changed
+   skipConfigUpdate => {
++    if (!preparedGesture.isMounted || !state.viewRef) {
++      return;
++    }
+     // If the underlying view has changed we need to reattach handlers to the new view
+     const viewTag = (0, _findNodeHandle.default)(state.viewRef);
+     const didUnderlyingViewChange = viewTag !== state.previousViewTag;
+diff --git a/node_modules/react-native-gesture-handler/lib/commonjs/handlers/gestures/GestureDetector/useMountReactions.js b/node_modules/react-native-gesture-handler/lib/commonjs/handlers/gestures/GestureDetector/useMountReactions.js
+index 6b1b9e8..c098ac8 100644
+--- a/node_modules/react-native-gesture-handler/lib/commonjs/handlers/gestures/GestureDetector/useMountReactions.js
++++ b/node_modules/react-native-gesture-handler/lib/commonjs/handlers/gestures/GestureDetector/useMountReactions.js
+@@ -21,6 +21,9 @@ function shouldUpdateDetector(relation, gesture) {
+ function useMountReactions(updateDetector, state) {
+   (0, _react.useEffect)(() => {
+     return _mountRegistry.MountRegistry.addMountListener(gesture => {
++      if (!state.isMounted) {
++        return;
++      }
+       // At this point the ref in the gesture config should be updated, so we can check if one of the gestures
+       // set in a relation with the gesture got mounted. If so, we need to update the detector to propagate
+       // the changes to the native side.
+diff --git a/node_modules/react-native-gesture-handler/lib/module/handlers/gestures/GestureDetector/useDetectorUpdater.js b/node_modules/react-native-gesture-handler/lib/module/handlers/gestures/GestureDetector/useDetectorUpdater.js
+index c8e3ae2..6c4a01c 100644
+--- a/node_modules/react-native-gesture-handler/lib/module/handlers/gestures/GestureDetector/useDetectorUpdater.js
++++ b/node_modules/react-native-gesture-handler/lib/module/handlers/gestures/GestureDetector/useDetectorUpdater.js
+@@ -16,6 +16,9 @@ export function useDetectorUpdater(state, preparedGesture, gesturesToAttach, ges
+   const updateAttachedGestures = useCallback(
+   // skipConfigUpdate is used to prevent unnecessary updates when only checking if the view has changed
+   skipConfigUpdate => {
++    if (!preparedGesture.isMounted || !state.viewRef) {
++      return;
++    }
+     // If the underlying view has changed we need to reattach handlers to the new view
+     const viewTag = findNodeHandle(state.viewRef);
+     const didUnderlyingViewChange = viewTag !== state.previousViewTag;
+diff --git a/node_modules/react-native-gesture-handler/lib/module/handlers/gestures/GestureDetector/useMountReactions.js b/node_modules/react-native-gesture-handler/lib/module/handlers/gestures/GestureDetector/useMountReactions.js
+index c113dfe..43df349 100644
+--- a/node_modules/react-native-gesture-handler/lib/module/handlers/gestures/GestureDetector/useMountReactions.js
++++ b/node_modules/react-native-gesture-handler/lib/module/handlers/gestures/GestureDetector/useMountReactions.js
+@@ -17,6 +17,9 @@ function shouldUpdateDetector(relation, gesture) {
+ export function useMountReactions(updateDetector, state) {
+   useEffect(() => {
+     return MountRegistry.addMountListener(gesture => {
++      if (!state.isMounted) {
++        return;
++      }
+       // At this point the ref in the gesture config should be updated, so we can check if one of the gestures
+       // set in a relation with the gesture got mounted. If so, we need to update the detector to propagate
+       // the changes to the native side.
+diff --git a/node_modules/react-native-gesture-handler/src/handlers/gestures/GestureDetector/useDetectorUpdater.ts b/node_modules/react-native-gesture-handler/src/handlers/gestures/GestureDetector/useDetectorUpdater.ts
+index d6d82c4..3bd11ab 100644
+--- a/node_modules/react-native-gesture-handler/src/handlers/gestures/GestureDetector/useDetectorUpdater.ts
++++ b/node_modules/react-native-gesture-handler/src/handlers/gestures/GestureDetector/useDetectorUpdater.ts
+@@ -28,6 +28,9 @@ export function useDetectorUpdater(
+   const updateAttachedGestures = useCallback(
+     // skipConfigUpdate is used to prevent unnecessary updates when only checking if the view has changed
+     (skipConfigUpdate?: boolean) => {
++      if (!preparedGesture.isMounted || !state.viewRef) {
++        return;
++      }
+       // If the underlying view has changed we need to reattach handlers to the new view
+       const viewTag = findNodeHandle(state.viewRef) as number;
+       const didUnderlyingViewChange = viewTag !== state.previousViewTag;
+diff --git a/node_modules/react-native-gesture-handler/src/handlers/gestures/GestureDetector/useMountReactions.ts b/node_modules/react-native-gesture-handler/src/handlers/gestures/GestureDetector/useMountReactions.ts
+index 61190d2..df01f8b 100644
+--- a/node_modules/react-native-gesture-handler/src/handlers/gestures/GestureDetector/useMountReactions.ts
++++ b/node_modules/react-native-gesture-handler/src/handlers/gestures/GestureDetector/useMountReactions.ts
+@@ -27,6 +27,9 @@ export function useMountReactions(
+ ) {
+   useEffect(() => {
+     return MountRegistry.addMountListener((gesture) => {
++      if (!state.isMounted) {
++        return;
++      }
+       // At this point the ref in the gesture config should be updated, so we can check if one of the gestures
+       // set in a relation with the gesture got mounted. If so, we need to update the detector to propagate
+       // the changes to the native side.
